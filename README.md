@@ -26,6 +26,67 @@ If Android blocks Accessibility for a sideloaded APK:
 3. Tap **Allow restricted settings**.
 4. Enable **Odin Screen Control**.
 
+## Development
+
+### Prerequisites
+
+- Flutter 3.50 or newer, with Dart 3.10 or newer
+- JDK 17
+- Android SDK with platform 36, build-tools 36, and NDK 28.2
+- An Android device or emulator on API 26 or newer
+
+Confirm the toolchain:
+
+```bash
+flutter doctor
+```
+
+Install packages from the project root:
+
+```bash
+flutter pub get
+```
+
+### Run tests
+
+```bash
+flutter test
+```
+
+Run a single file:
+
+```bash
+flutter test test/privacy_and_local_test.dart
+```
+
+### Build the APK
+
+Release APK:
+
+```bash
+flutter build apk --release
+```
+
+The universal APK is written to:
+
+```text
+build/app/outputs/flutter-apk/app-release.apk
+```
+
+Architecture-specific APKs:
+
+```bash
+flutter build apk --release --split-per-abi
+```
+
+Those files are written next to the universal APK as `app-armeabi-v7a-release.apk`, `app-arm64-v8a-release.apk`, and `app-x86_64-release.apk`.
+
+The current release build is signed with the debug keystore, which is enough for sideloading and local testing. Install it with:
+
+```bash
+adb install -r build/app/outputs/flutter-apk/app-release.apk
+```
+
 ## Privacy notes
 
 - Cloud models receive the prompts and screen text needed for a task.
