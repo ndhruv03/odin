@@ -6,10 +6,15 @@ import 'screen_automation_service.dart';
 import 'app_launcher_service.dart';
 import 'notification_service.dart';
 import 'task_history_logger.dart';
-import 'shizuku_service.dart';
 import 'skill_memory_service.dart';
 import 'recovery_engine.dart';
+import 'action_policy.dart';
+import 'action_handler.dart';
+import '../config/app_identity.dart';
+import '../core/assistant_core.dart';
+import '../core/openai_llm_adapter.dart';
 import '../models/saved_skill.dart';
+import 'package:flutter/foundation.dart';
 
 /// Executes multi-step UI automation tasks using LLM-guided screen reading.
 ///
@@ -19,13 +24,15 @@ class TaskExecutor {
   final AiService _aiService;
   final ScreenAutomationService _screenService;
   final AppLauncherService _appLauncher;
-  final ShizukuService _shizukuService;
   final NotificationService _notificationService = NotificationService();
   final SkillMemoryService _skillMemory = SkillMemoryService();
+  late final AssistantCore _core;
   final RecoveryEngine _recoveryEngine = RecoveryEngine();
 
   /// Callback to report progress messages to the UI
   final void Function(String message)? onProgress;
+  final ConfirmCallback? confirmSensitive;
+  final ChoiceCallback? chooseOption;
 
   /// Set to true to cancel the running task
   bool _cancelled = false;
@@ -35,59 +42,32 @@ class TaskExecutor {
     required AiService aiService,
     required ScreenAutomationService screenService,
     required AppLauncherService appLauncher,
-    required ShizukuService shizukuService,
     this.onProgress,
+    this.confirmSensitive,
+    this.chooseOption,
   }) : _aiService = aiService,
        _screenService = screenService,
-       _appLauncher = appLauncher,
-       _shizukuService = shizukuService;
+       _appLauncher = appLauncher {
+    _core = AssistantCore(
+      adapter: OpenAiLlmAdapter(aiService),
+      aiService: aiService,
+    );
+  }
 
   /// Cancel the currently running task — takes effect immediately
   void cancel() {
     _cancelled = true;
+    _core.cancel();
     if (_cancelCompleter != null && !_cancelCompleter!.isCompleted) {
       _cancelCompleter!.complete();
     }
   }
 
-  static const String _taskSystemPrompt = '''
-You are a phone automation agent. You are given a TASK and the current SCREEN content.
-You must decide what single action to take next to accomplish the task.
-
-Respond with ONLY a JSON object (no markdown, no code fences):
-{
-  "action": "action_name",
-  "params": {"key": "value"},
-  "reasoning": "why you chose this action",
-  "is_complete": false
-}
-
-Available actions:
-- click_text: {"text": "exact text to click"} - Click an element by its visible text
-- click_at: {"x": 540, "y": 960} - Click at screen coordinates (use bounds from screen dump)
-- type_text: {"text": "hello", "field_hint": "optional hint"} - Type into the focused/first edit field
-- press_enter: {} - Press the Enter/Search key on the keyboard to submit a search/form
-- scroll: {"direction": "down"} - Scroll down/up on the current view
-- swipe: {"startX": 540, "startY": 2000, "endX": 540, "endY": 500} - Swipe from start to end coordinates (e.g. open app drawer, navigate carousels)
-- press_back: {} - Press the back button
-- press_home: {} - Press the home button
-- open_app: {"app_name": "WhatsApp"} - Open an app
-- wait: {} - Wait a moment for content to load
-- done: {} - Task is complete
-
-Rules:
-- You will receive a TEXT DUMP of the accessibility tree containing exact text strings and center coordinates.
-- ALWAYS use the text dump to decide your next action.
-- If you need to click something, prefer using `click_text`. If the element does not have text, use `click_at` with the coordinates provided in the text dump.
-- When typing in a search box, you MUST click it first, wait a step, and THEN type.
-- After typing a search query, use `press_enter` once. If the screen does not change, click the exact visible suggestion text. Do not repeat the same submit action more than twice.
-- Never scroll or swipe more than three times in a row. After three scrolls, choose the best visible result or take a different action instead of continuing to browse indefinitely.
-- Set is_complete=true ONLY when the task is fully done.
-- If you need to find something by scrolling, scroll and then check the screen again.
-- If you need to open an app (like Wikipedia, Spotify, etc.) and you cannot find it after a couple of scrolls, ASSUME it is not installed. Immediately open Chrome or Google to search for the info on the web instead.
-- If stuck after 3 attempts, set is_complete=true and explain in reasoning.
-- Keep reasoning very brief (1 sentence)
-''';
+  void _debugLog(String message) {
+    if (kDebugMode) {
+      developer.log(message, name: AppIdentity.appName);
+    }
+  }
 
   /// Extract JSON safely even if wrapped in markdown or conversational text
   String _extractJson(String text) {
@@ -126,7 +106,7 @@ Rules:
       await ScreenAutomationService.logToNative(
         "[TaskExecutor] Accessibility service not running, returning early.",
       );
-      return 'Accessibility service is not enabled. Go to Settings \u2192 Accessibility \u2192 PrivateAgent Screen Control and enable it.';
+      return 'Accessibility service is not enabled. Go to Settings → Accessibility → ${AppIdentity.screenControlLabel} and enable it.';
     }
 
     final results = <String>[];
@@ -136,29 +116,39 @@ Rules:
     // Check skill memory first
     final savedSkill = await _skillMemory.findSkill(userGoal);
     if (savedSkill != null && savedSkill.isReliable) {
-      _report(
-        'Found saved skill! Replaying ${savedSkill.steps.length} steps...',
-      );
-      final replaySuccess = await _replaySkill(savedSkill, results);
-      if (replaySuccess) {
-        results.add('Task complete via skill memory.');
-        _report('Task complete (via skill memory).');
-        await _notificationService.showTaskCompleteNotification(
-          'Task Completed',
-          'Agent finished its goal using memory.',
-        );
-        await TaskHistoryLogger.logTask(
-          userGoal,
-          'Success',
-          0,
-          savedSkill.steps.length,
-          results,
-        );
-        await _screenService.showToast('Task Complete! (Memory)');
-        return 'Done.';
+      final replayApproved = confirmSensitive == null
+          ? false
+          : await confirmSensitive!(
+              'Replay saved skill?',
+              'Odin found a saved sequence for a similar task. Replay ${savedSkill.steps.length} steps?',
+            );
+      if (!replayApproved) {
+        _report('Skipping saved skill replay.');
       } else {
-        _report('Replay failed, falling back to AI...');
-        await _skillMemory.recordFailure(savedSkill.id);
+        _report(
+          'Found saved skill! Replaying ${savedSkill.steps.length} steps...',
+        );
+        final replaySuccess = await _replaySkill(savedSkill, results);
+        if (replaySuccess) {
+          results.add('Task complete via skill memory.');
+          _report('Task complete (via skill memory).');
+          await _notificationService.showTaskCompleteNotification(
+            'Task Completed',
+            'Agent finished its goal using memory.',
+          );
+          await TaskHistoryLogger.logTask(
+            userGoal,
+            'Success',
+            0,
+            savedSkill.steps.length,
+            results,
+          );
+          await _screenService.showToast('Task Complete! (Memory)');
+          return 'Done.';
+        } else {
+          _report('Replay failed, falling back to AI...');
+          await _skillMemory.recordFailure(savedSkill.id);
+        }
       }
     }
 
@@ -200,7 +190,7 @@ Rules:
       // If no shortcut is used, and we are currently inside the PrivateAgent app,
       // press Home so the AI doesn't see its own chat bubbles and get confused by the task text.
       final currentPkg = await _screenService.getCurrentPackage();
-      if (currentPkg == 'com.orailnoor.privateagent') {
+      if (currentPkg == AppIdentity.applicationId) {
         _report('Moving to background...');
         await _screenService.pressHome();
         await Future.delayed(const Duration(milliseconds: 1500));
@@ -245,15 +235,7 @@ Rules:
       final screenContent = _aiService.useScreenCompression
           ? await _screenService.getCompressedScreenDescription(userGoal)
           : await _screenService.getScreenDescription();
-      developer.log(
-        '=== SCREEN DUMP (Step ${step + 1}) ===\n$screenContent',
-        name: 'PrivateAgent',
-      );
-
-      // Determine previous result string
-      final prevResultStr = step > 0 && results.isNotEmpty
-          ? '\nPREVIOUS ACTION RESULT: ${results.last}\n'
-          : '';
+      _debugLog('=== SCREEN DUMP (Step ${step + 1}) ===\n$screenContent');
 
       // Build failure hint if agent is stuck in a loop
       String failureHint = '';
@@ -262,21 +244,24 @@ Rules:
             '\n\nWARNING: You have failed $consecutiveFailures times in a row with the same approach. You MUST try a completely different action. If open_app failed, try press_home and look for the app icon on the home screen instead. If click_text failed, use click_at with coordinates. Do NOT repeat the same failed action.';
       }
 
-      // 2. Build the prompt (system prompt is sent separately via sendTaskMessage)
+      final skillHints = await _skillMemory.relevantHints(userGoal);
       final prompt =
-          '''TASK: $userGoal
+          '${_core.buildTaskPrompt(
+            goal: userGoal,
+            screenText: screenContent,
+            previousResult: results.isEmpty ? '' : results.last,
+            step: step + 1,
+            maxSteps: _aiService.maxSteps,
+            skillHints: skillHints,
+          )}$failureHint';
 
-CURRENT SCREEN TEXT DUMP:
-$screenContent$prevResultStr$failureHint
-Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. What is the next action?''';
-
-      developer.log('=== AI PROMPT ===\n$prompt', name: 'PrivateAgent');
+      _debugLog('=== AI PROMPT ===\n$prompt');
 
       // 3. Get AI response — races against cancel signal so Stop works immediately
       String response;
       try {
         _cancelCompleter = Completer<void>();
-        final aiFuture = _aiService.sendTaskMessage(_taskSystemPrompt, prompt);
+        final aiFuture = _core.completeTask(prompt);
 
         // Race: whichever finishes first wins
         final result = await Future.any([
@@ -302,14 +287,11 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           return 'Task cancelled.';
         }
 
-        final aiResponse = result as AiResponse;
+        final aiResponse = result;
         response = aiResponse.content;
         totalTokens += aiResponse.totalTokens;
 
-        developer.log(
-          '=== RAW AI RESPONSE ===\n$response',
-          name: 'PrivateAgent',
-        );
+        _debugLog('=== RAW AI RESPONSE ===\n$response');
       } catch (e) {
         if (_cancelled) {
           results.add('Task cancelled by user.');
@@ -369,35 +351,25 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
       // 4. Parse the action (with one retry on failure)
       Map<String, dynamic>? actionJson;
-      String? parsedJsonStr;
       try {
         String jsonStr = _extractJson(response);
 
         actionJson = jsonDecode(jsonStr) as Map<String, dynamic>;
-        parsedJsonStr = jsonStr;
       } catch (firstError) {
         // First attempt failed — retry once
-        developer.log(
+        _debugLog(
           '=== JSON PARSE FAILED, RETRYING ===\nError: $firstError\nRaw: $response',
-          name: 'PrivateAgent',
         );
         _report('Retrying step ${step + 1}...\n(Failed to parse: $firstError)');
         // Wait 2 seconds before retrying to prevent rate-limit spam
         await Future.delayed(const Duration(seconds: 2));
         try {
-          final retryResponse = await _aiService.sendTaskMessage(
-            _taskSystemPrompt,
-            prompt,
-          );
+          final retryResponse = await _core.completeTask(prompt);
           totalTokens += retryResponse.totalTokens;
-          developer.log(
-            '=== RETRY AI RESPONSE ===\n${retryResponse.content}',
-            name: 'PrivateAgent',
-          );
+          _debugLog('=== RETRY AI RESPONSE ===\n${retryResponse.content}');
 
           String jsonStr = _extractJson(retryResponse.content);
           actionJson = jsonDecode(jsonStr) as Map<String, dynamic>;
-          parsedJsonStr = jsonStr;
         } catch (e) {
           results.add('Step ${step + 1}: Error after retry: $e');
 
@@ -426,9 +398,8 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
       final reasoning = actionJson['reasoning'] as String? ?? '';
       final isComplete = actionJson['is_complete'] == true;
 
-      developer.log(
+      _debugLog(
         '=== PARSED ACTION ===\nAction: $action\nParams: $params\nReasoning: $reasoning\nIs Complete: $isComplete',
-        name: 'PrivateAgent',
       );
 
       _report('Step ${step + 1}: $reasoning');
@@ -456,6 +427,19 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
       switch (action) {
         case 'click_text':
           final text = params['text'] as String? ?? '';
+          if (ActionPolicy.isSensitiveTap(text)) {
+            final approved = confirmSensitive == null
+                ? false
+                : await confirmSensitive!(
+                    'Confirm tap?',
+                    'Odin wants to tap "$text". Continue?',
+                  );
+            if (!approved) {
+              success = false;
+              actionResult = 'Sensitive tap cancelled';
+              break;
+            }
+          }
           success = await _screenService.clickByText(text);
           actionResult = success
               ? 'Clicked "$text"'
@@ -513,7 +497,21 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
         case 'open_app':
           final appName = params['app_name'] as String? ?? '';
-          actionResult = await _appLauncher.openApp(appName);
+          final matches = await _appLauncher.searchApps(appName);
+          if (matches.length > 1 && chooseOption != null) {
+            final selected = await chooseOption!(
+              'Choose an app',
+              matches.map((app) => app.name).toList(),
+            );
+            if (selected == null) {
+              actionResult = 'Cancelled.';
+              success = false;
+              break;
+            }
+            actionResult = await _appLauncher.openApp(selected);
+          } else {
+            actionResult = await _appLauncher.openApp(appName);
+          }
           success = actionResult.startsWith('Opened');
           break;
 
@@ -537,10 +535,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           actionResult = 'Unknown action: $action';
       }
 
-      developer.log(
-        '=== NATIVE EXECUTION RESULT ===\n$actionResult',
-        name: 'PrivateAgent',
-      );
+      _debugLog('=== NATIVE EXECUTION RESULT ===\n$actionResult');
 
       // Track consecutive failures to detect stuck loops
       if (!success) {
@@ -582,15 +577,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
           await _screenService.pressBack();
         } else if (recovery.action == 'scroll') {
           final dir = recovery.params['direction'] ?? 'down';
-          if (dir == 'down') {
-            await _shizukuService.runCommand(
-              'input swipe 540 1800 540 600 600',
-            );
-          } else {
-            await _shizukuService.runCommand(
-              'input swipe 540 600 540 1800 600',
-            );
-          }
+          await _performScroll(dir);
         } else if (recovery.action == 'press_home') {
           await _screenService.pressHome();
         }
@@ -661,16 +648,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
   }
 
   Future<bool> _submitKeyboardAction() async {
-    if (await _screenService.pressEnter()) return true;
-
-    final shizukuAvailable = await _shizukuService.checkAvailability();
-    if (!shizukuAvailable) return false;
-
-    final result = await _shizukuService.runCommand('input keyevent 66');
-    final normalized = result.toLowerCase();
-    return !normalized.contains('not running') &&
-        !normalized.contains('permission denied') &&
-        !normalized.startsWith('error');
+    return _screenService.pressEnter();
   }
 
   Future<bool> _performScroll(String direction) async {
@@ -686,19 +664,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
     double endX,
     double endY,
   ) async {
-    if (await _screenService.swipe(startX, startY, endX, endY)) return true;
-
-    final shizukuAvailable = await _shizukuService.checkAvailability();
-    if (!shizukuAvailable) return false;
-
-    final result = await _shizukuService.runCommand(
-      'input swipe ${startX.toInt()} ${startY.toInt()} '
-      '${endX.toInt()} ${endY.toInt()} 600',
-    );
-    final normalized = result.toLowerCase();
-    return !normalized.contains('not running') &&
-        !normalized.contains('permission denied') &&
-        !normalized.startsWith('error');
+    return _screenService.swipe(startX, startY, endX, endY);
   }
 
   /// Replays a saved skill without using the LLM
@@ -794,10 +760,7 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
       }
 
       results.add('Memory Replay Step ${i + 1}: $actionResult');
-      developer.log(
-        '=== MEMORY REPLAY RESULT ===\n$actionResult',
-        name: 'PrivateAgent',
-      );
+      _debugLog('=== MEMORY REPLAY RESULT ===\n$actionResult');
 
       if (!success) {
         return false; // Break out of replay if a step fails

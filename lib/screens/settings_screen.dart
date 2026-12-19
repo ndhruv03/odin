@@ -3,26 +3,23 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart';
 import '../services/ai_service.dart';
-import '../services/shizuku_service.dart';
 import '../services/screen_automation_service.dart';
-import '../services/telegram_service.dart';
+import '../services/local_endpoint.dart';
+import 'memory_screen.dart';
 import 'task_history_screen.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 import '../config/feature_flags.dart';
+import '../config/app_identity.dart';
 
 class SettingsScreen extends StatefulWidget {
   final AiService aiService;
-  final ShizukuService shizukuService;
   final ScreenAutomationService screenAutomationService;
-  final TelegramService telegramService;
 
   const SettingsScreen({
     super.key,
     required this.aiService,
-    required this.shizukuService,
     required this.screenAutomationService,
-    required this.telegramService,
   });
 
   @override
@@ -34,9 +31,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   late TextEditingController _apiKeyController;
   late TextEditingController _baseUrlController;
   late TextEditingController _modelController;
-  late TextEditingController _telegramTokenController;
   bool _obscureKey = true;
-  bool _telegramEnabled = false;
   double _maxSteps = 15;
   bool _disableMaxSteps = false;
   late TextEditingController _maxTokensController;
@@ -55,10 +50,6 @@ class _SettingsScreenState extends State<SettingsScreen>
     _apiKeyController = TextEditingController(text: widget.aiService.apiKey);
     _baseUrlController = TextEditingController(text: widget.aiService.baseUrl);
     _modelController = TextEditingController(text: widget.aiService.model);
-    _telegramTokenController = TextEditingController(
-      text: widget.telegramService.botToken,
-    );
-    _telegramEnabled = widget.telegramService.isEnabled;
     _maxSteps = widget.aiService.rawMaxSteps.toDouble();
     _disableMaxSteps = widget.aiService.disableMaxSteps;
     _temperature = widget.aiService.temperature;
@@ -72,7 +63,6 @@ class _SettingsScreenState extends State<SettingsScreen>
     _apiKeyController.addListener(_autoSave);
     _baseUrlController.addListener(_autoSave);
     _modelController.addListener(_autoSave);
-    _telegramTokenController.addListener(_autoSave);
     _maxTokensController.addListener(_autoSave);
 
     _checkPermissions();
@@ -98,12 +88,10 @@ class _SettingsScreenState extends State<SettingsScreen>
     _apiKeyController.removeListener(_autoSave);
     _baseUrlController.removeListener(_autoSave);
     _modelController.removeListener(_autoSave);
-    _telegramTokenController.removeListener(_autoSave);
     _maxTokensController.removeListener(_autoSave);
     _apiKeyController.dispose();
     _baseUrlController.dispose();
     _modelController.dispose();
-    _telegramTokenController.dispose();
     _maxTokensController.dispose();
     super.dispose();
   }
@@ -152,11 +140,6 @@ class _SettingsScreenState extends State<SettingsScreen>
       model: _modelController.text.trim(),
     );
 
-    widget.telegramService.saveSettings(
-      botToken: _telegramTokenController.text.trim(),
-      isEnabled: _telegramEnabled,
-    );
-
     widget.aiService.saveMaxSteps(_maxSteps.toInt());
     widget.aiService.saveDisableMaxSteps(_disableMaxSteps);
     widget.aiService.saveAdvancedSettings(
@@ -171,7 +154,8 @@ class _SettingsScreenState extends State<SettingsScreen>
     final baseUrl = _baseUrlController.text.trim();
     final apiKey = _apiKeyController.text.trim();
 
-    if (baseUrl.isEmpty || apiKey.isEmpty) {
+    if (baseUrl.isEmpty ||
+        (!LocalEndpoint.isLocalHost(baseUrl) && apiKey.isEmpty)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Please enter Base URL and API Key first.'),
@@ -448,7 +432,8 @@ class _SettingsScreenState extends State<SettingsScreen>
           _buildSettingsCard(
             icon: Icons.psychology_outlined,
             title: 'AI Engine Configuration',
-            subtitle: 'Supports any OpenAI-compatible API endpoint',
+            subtitle:
+                'Cloud APIs need a key. Local Ollama or LM Studio can run without one.',
             isDark: isDark,
             children: [
               TextField(
@@ -467,6 +452,16 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ),
                 obscureText: _obscureKey,
               ),
+              const SizedBox(height: 8),
+              Text(
+                LocalEndpoint.isLocalHost(_baseUrlController.text)
+                    ? 'Local server selected. API key is optional. For another computer on your LAN, use http://<computer-ip>:11434/v1.'
+                    : 'Cloud providers need an API key and HTTPS.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.onSurface.withOpacity(0.7),
+                ),
+              ),
               const SizedBox(height: 12),
               TextField(
                 controller: _baseUrlController,
@@ -483,12 +478,24 @@ class _SettingsScreenState extends State<SettingsScreen>
                 children: [
                   ActionChip(
                     label: const Text(
-                      'Local Server',
+                      'Ollama on this phone',
                       style: TextStyle(fontSize: 11),
                     ),
-                    tooltip: 'For local Llama.cpp or LM Studio',
-                    onPressed: () =>
-                        _baseUrlController.text = 'http://192.168.1.X:8080/v1',
+                    tooltip: 'Ollama running on this device',
+                    onPressed: () {
+                      _baseUrlController.text = LocalEndpoint.ollamaOnDeviceUrl;
+                      _modelController.text = 'llama3.2';
+                    },
+                  ),
+                  ActionChip(
+                    label: const Text(
+                      'LM Studio on this phone',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                    onPressed: () {
+                      _baseUrlController.text =
+                          LocalEndpoint.lmStudioOnDeviceUrl;
+                    },
                   ),
                   ActionChip(
                     label: const Text(
@@ -592,7 +599,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               SwitchListTile(
                 title: const Text('Disable Maximum Steps'),
                 subtitle: const Text(
-                  '⚠️ Can cause infinite loops.',
+                  'Still capped at 50 steps. Leaving this on can make tasks run longer than usual.',
                   style: TextStyle(color: Colors.orange, fontSize: 12),
                 ),
                 value: _disableMaxSteps,
@@ -726,7 +733,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                       if (await FlutterOverlayWindow.isActive() == false) {
                         await FlutterOverlayWindow.showOverlay(
                           enableDrag: true,
-                          overlayTitle: "PrivateAgent",
+                          overlayTitle: "Odin",
                           overlayContent: "Floating Assistant",
                           flag: OverlayFlag.focusPointer,
                           alignment: OverlayAlignment.centerRight,
@@ -750,35 +757,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             ],
           ),
 
-          // 5. Telegram Remote Access Card
-          _buildSettingsCard(
-            icon: Icons.send_and_archive_outlined,
-            title: 'Telegram Remote Access',
-            subtitle: 'Control your agent remotely from anywhere',
-            isDark: isDark,
-            children: [
-              TextField(
-                controller: _telegramTokenController,
-                decoration: _buildInputDecoration(
-                  labelText: 'Telegram Bot Token',
-                  hintText: '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11',
-                  prefixIcon: const Icon(Icons.send_rounded, size: 18),
-                ),
-              ),
-              SwitchListTile(
-                title: const Text('Enable Telegram Bot'),
-                subtitle: const Text('Allows remote control via Telegram chat'),
-                value: _telegramEnabled,
-                onChanged: (val) {
-                  setState(() => _telegramEnabled = val);
-                  _autoSave();
-                },
-                contentPadding: EdgeInsets.zero,
-              ),
-            ],
-          ),
-
-          // 6. Accessibility Screen Control Card
+          // 5. Accessibility Screen Control Card
           _buildSettingsCard(
             icon: Icons.visibility_outlined,
             title: 'Screen Control (Accessibility)',
@@ -796,19 +775,32 @@ class _SettingsScreenState extends State<SettingsScreen>
             children: _buildPermissionTiles(),
           ),
 
-          // 8. Task History Card
           _buildSettingsCard(
-            icon: Icons.history_outlined,
-            title: 'Execution logs',
-            subtitle: 'View history of tasks and token analytics',
+            icon: Icons.lock_outline_rounded,
+            title: 'Memory and privacy',
+            subtitle: 'Review or delete chats, skills, and task traces',
             isDark: isDark,
             children: [
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('View Task History'),
+                title: const Text('Manage stored data'),
                 subtitle: const Text(
-                  'Access complete trace of execution steps',
+                  'Encrypted on this phone, with automatic limits',
                 ),
+                trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => const MemoryScreen(),
+                    ),
+                  );
+                },
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('View task history'),
+                subtitle: const Text('See recent automation results'),
                 trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
                 onTap: () {
                   Navigator.push(
@@ -825,7 +817,7 @@ class _SettingsScreenState extends State<SettingsScreen>
           // 9. About / Links Card
           _buildSettingsCard(
             icon: Icons.info_outline_rounded,
-            title: 'About PrivateAgent',
+            title: 'About Odin',
             subtitle: 'Resources and repository access',
             isDark: isDark,
             children: [
@@ -964,79 +956,6 @@ class _SettingsScreenState extends State<SettingsScreen>
     return list;
   }
 
-  Widget _buildShizukuCard() {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  widget.shizukuService.isAvailable
-                      ? Icons.link
-                      : Icons.link_off,
-                  color: widget.shizukuService.isAvailable
-                      ? Colors.green
-                      : Colors.grey,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  widget.shizukuService.isAvailable
-                      ? 'Shizuku is running'
-                      : 'Shizuku not detected',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: widget.shizukuService.isAvailable
-                        ? Colors.green
-                        : Colors.grey,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            if (!widget.shizukuService.isAvailable) ...[
-              const Text(
-                '1. Install Shizuku from Play Store\n'
-                '2. Open Shizuku and start it via Wireless Debugging\n'
-                '3. Come back here and tap "Check Again"',
-                style: TextStyle(fontSize: 13),
-              ),
-              const SizedBox(height: 12),
-              OutlinedButton(
-                onPressed: () async {
-                  await widget.shizukuService.checkAvailability();
-                  if (mounted) setState(() {});
-                },
-                child: const Text('Check Again'),
-              ),
-            ] else if (!widget.shizukuService.hasPermission) ...[
-              OutlinedButton(
-                onPressed: () async {
-                  await widget.shizukuService.requestPermission();
-                  if (mounted) setState(() {});
-                },
-                child: const Text('Grant Shizuku Permission'),
-              ),
-            ] else ...[
-              Row(
-                children: [
-                  const Icon(Icons.check_circle, color: Colors.green, size: 16),
-                  const SizedBox(width: 4),
-                  Text(
-                    'Permission granted — ADB commands available',
-                    style: TextStyle(color: Colors.green[700], fontSize: 13),
-                  ),
-                ],
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildAccessibilityCard() {
     return FutureBuilder<bool>(
       future: widget.screenAutomationService.isServiceRunning(),
@@ -1070,7 +989,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                 const SizedBox(height: 12),
                 if (!isRunning) ...[
                   const Text(
-                    'Tap below to open Accessibility Settings, then find "PrivateAgent Screen Control" and enable it.',
+                    'Tap below to open Accessibility Settings, then find "${AppIdentity.screenControlLabel}" and enable it.',
                     style: TextStyle(fontSize: 13),
                   ),
                   const SizedBox(height: 12),

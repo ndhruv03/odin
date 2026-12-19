@@ -149,6 +149,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     "isCheckable" to node.isCheckable,
                     "isChecked" to node.isChecked,
                     "isFocused" to node.isFocused,
+                    "isPassword" to node.isPassword,
                     "bounds" to mapOf(
                         "left" to rect.left,
                         "top" to rect.top,

@@ -11,7 +11,6 @@ import 'services/ai_service.dart';
 import 'services/task_executor.dart';
 import 'services/screen_automation_service.dart';
 import 'services/app_launcher_service.dart';
-import 'services/shizuku_service.dart';
 import 'services/chat_history_service.dart';
 import 'models/chat_message.dart';
 import 'widgets/message_bubble.dart';
@@ -35,7 +34,6 @@ class _OverlayAppState extends State<OverlayApp> {
   late final AiService _aiService;
   late final ScreenAutomationService _screenService;
   late final AppLauncherService _appLauncher;
-  late final ShizukuService _shizukuService;
   late final Future<void> _servicesReady;
   StreamSubscription<dynamic>? _overlaySubscription;
   TaskExecutor? _executor;
@@ -49,7 +47,6 @@ class _OverlayAppState extends State<OverlayApp> {
     _aiService = AiService();
     _screenService = ScreenAutomationService();
     _appLauncher = AppLauncherService();
-    _shizukuService = ShizukuService();
     _servicesReady = _initializeServices();
     _overlaySubscription = FlutterOverlayWindow.overlayListener.listen(
       _handleMainAppEvent,
@@ -60,7 +57,7 @@ class _OverlayAppState extends State<OverlayApp> {
       ChatMessage(
         role: 'assistant',
         content:
-            'Hi! I am your Private Agent. Ask me to perform any task on your screen.',
+            'Hi! I am Odin. Ask me to perform any task on your screen.',
       ),
     );
   }
@@ -138,12 +135,6 @@ class _OverlayAppState extends State<OverlayApp> {
     // 3. Initialize AI Service settings
     await _aiService.init();
 
-    // 4. Safely query Shizuku without locking startup
-    try {
-      await _shizukuService.checkAvailability();
-    } catch (e) {
-      log("Shizuku check error: $e");
-    }
   }
 
   void _scrollToBottom() {
@@ -230,7 +221,6 @@ class _OverlayAppState extends State<OverlayApp> {
         aiService: _aiService,
         screenService: _screenService,
         appLauncher: _appLauncher,
-        shizukuService: _shizukuService,
         onProgress: (msg) {
           log("Overlay Task Progress: $msg");
           if (mounted) {
@@ -426,7 +416,7 @@ class _OverlayAppState extends State<OverlayApp> {
                       ),
                       const SizedBox(width: 8),
                       const Text(
-                        'Private Agent',
+                        'Odin',
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
@@ -439,7 +429,7 @@ class _OverlayAppState extends State<OverlayApp> {
                     children: [
                       Semantics(
                         button: true,
-                        label: 'Open PrivateAgent',
+                        label: 'Open Odin',
                         child: GestureDetector(
                           onTap: () => unawaited(_openMainApp()),
                           child: const Padding(

@@ -4,18 +4,23 @@ import 'dart:developer' as developer;
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../models/chat_message.dart';
+import '../core/assistant_core.dart';
+import '../core/llm_adapter.dart';
+import '../core/openai_llm_adapter.dart';
 import '../services/ai_service.dart';
 import '../services/action_handler.dart';
 import '../services/voice_service.dart';
 import '../widgets/message_bubble.dart';
-import '../services/telegram_service.dart';
+import '../widgets/confirm_dialogs.dart';
 import '../services/chat_history_service.dart';
 import '../services/notification_service.dart';
+import 'memory_screen.dart';
 import 'settings_screen.dart';
 import 'task_history_screen.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 import '../main.dart';
 import '../config/feature_flags.dart';
+import '../config/app_identity.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -28,14 +33,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final AiService _aiService = AiService();
+  late final AssistantCore _core = AssistantCore(
+    adapter: OpenAiLlmAdapter(_aiService),
+    aiService: _aiService,
+  );
   final ActionHandler _actionHandler = ActionHandler();
   final VoiceService _voiceService = VoiceService();
   final NotificationService _notificationService = NotificationService();
-  late final TelegramService _telegramService;
 
   final List<ChatMessage> _messages = [];
   bool _isLoading = false;
   bool _isListening = false;
+  bool _accessibilityReady = false;
+  String _taskStatus = '';
 
   // Custom switch state: 'chat' or 'agent'
   String _mode = 'chat';
@@ -51,7 +61,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _telegramService = TelegramService(_actionHandler, _aiService);
     _initServices();
     _startOverlayHistorySync();
     // Register as the handler for overlay bubble tasks
@@ -62,12 +71,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _aiService.init();
     await _notificationService.requestPermission();
     await _voiceService.init();
-    await _telegramService.init();
-    await _actionHandler.shizuku.checkAvailability();
+    final accessibilityReady =
+        await _actionHandler.screenAutomation.isServiceRunning();
 
     if (mounted) {
-      setState(() {});
+      setState(() {
+        _accessibilityReady = accessibilityReady;
+      });
     }
+  }
+
+  Future<bool> _confirm(String title, String message) {
+    if (!mounted) return Future.value(false);
+    return showConfirmDialog(context, title: title, message: message);
+  }
+
+  Future<String?> _choose(String title, List<String> options) {
+    if (!mounted) return Future.value(null);
+    return showChoiceDialog(context, title: title, options: options);
   }
 
   Future<void> _saveSession() async {
@@ -116,8 +137,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     try {
       final isAgent = _mode == 'agent';
-      final stream = _aiService
-          .sendMessageStream(text.trim(), isAgentMode: isAgent)
+      final stream = _core
+          .streamChat(userText: text.trim(), agentMode: isAgent)
           .timeout(
             const Duration(seconds: 90),
             onTimeout: (sink) {
@@ -145,8 +166,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
       await _saveSession();
 
-      // Check if it's an action
-      final action = _aiService.parseAction(accumulated);
+      final turn = await _core.interpret(
+        LlmResult(content: accumulated),
+        agentMode: isAgent,
+      );
+      final action = turn.action;
 
       if (action != null) {
         // If it's an action, we remove the raw JSON message from display
@@ -155,16 +179,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         });
 
         await _showTaskProgressOverlay('Starting: ${text.trim()}');
+        await _notificationService.showOngoingTaskNotification(text.trim());
+        if (mounted) {
+          setState(() => _taskStatus = 'Starting: ${text.trim()}');
+        }
 
         // Execute the action (pass aiService for multi-step tasks)
         final result = await _actionHandler.execute(
           action,
           aiService: _aiService,
+          isAgentMode: isAgent,
+          confirm: _confirm,
+          choose: _choose,
           onProgress: (msg) {
-            developer.log('Task progress: $msg', name: 'PrivateAgent');
+            developer.log('Task progress: $msg', name: AppIdentity.appName);
             _sendOverlayEvent('OVERLAY_PROGRESS', msg);
             if (mounted) {
               setState(() {
+                _taskStatus = msg;
                 _messages.add(
                   ChatMessage(role: 'assistant', content: '⏳ $msg'),
                 );
@@ -173,6 +205,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
           },
         );
+        await _notificationService.cancelOngoingTaskNotification();
 
         setState(() {
           _messages.add(
@@ -218,7 +251,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _messages.add(
             ChatMessage(
               role: 'assistant',
-              content: 'Error: ${e.toString().replaceFirst('Exception: ', '')}',
+              content:
+                  'Odin could not finish that request. ${e.toString().replaceFirst('Exception: ', '')}',
             ),
           );
         });
@@ -227,6 +261,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _isLoading = false;
+          _taskStatus = '';
         });
         _scrollToBottom();
         _updateOverlayState();
@@ -245,7 +280,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!await FlutterOverlayWindow.isActive()) {
       await FlutterOverlayWindow.showOverlay(
         enableDrag: true,
-        overlayTitle: 'PrivateAgent',
+        overlayTitle: 'Odin',
         overlayContent: 'Performing task...',
         flag: OverlayFlag.focusPointer,
         alignment: OverlayAlignment.centerRight,
@@ -325,7 +360,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _sessionId = DateTime.now().millisecondsSinceEpoch.toString();
       _sessionTitle = '';
       _messages.clear();
-      _aiService.clearHistory();
+      _core.clearHistory();
     });
   }
 
@@ -338,10 +373,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _messages.add(ChatMessage.fromJson(m));
       }
 
-      _aiService.clearHistory();
+      _core.clearHistory();
       for (final m in _messages) {
         if (m.actionResult != null) continue;
-        _aiService.addHistoryMessage(m.role, m.content);
+        _core.remember(m.role, m.content);
       }
     });
     _scrollToBottom();
@@ -354,7 +389,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _textController.dispose();
     _scrollController.dispose();
     _voiceService.dispose();
-    _telegramService.dispose();
     super.dispose();
   }
 
@@ -401,7 +435,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final imported = handoff.map(ChatMessage.fromJson).toList();
       for (final message in imported) {
         if (message.actionResult == null) {
-          _aiService.addHistoryMessage(message.role, message.content);
+          _core.remember(message.role, message.content);
         }
       }
       setState(() {
@@ -435,7 +469,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (await FlutterOverlayWindow.isActive()) return;
       await FlutterOverlayWindow.showOverlay(
         enableDrag: true,
-        overlayTitle: "PrivateAgent",
+        overlayTitle: "Odin",
         overlayContent: _isLoading
             ? "Performing task..."
             : "Floating Assistant",
@@ -491,17 +525,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
             children: [
               TextSpan(
-                text: 'Private',
+                text: AppIdentity.appName,
                 style: TextStyle(
                   fontWeight: FontWeight.w900,
                   color: Theme.of(context).colorScheme.primary,
-                  letterSpacing: -0.5,
-                ),
-              ),
-              const TextSpan(
-                text: 'Agent',
-                style: TextStyle(
-                  fontWeight: FontWeight.w400,
                   letterSpacing: -0.5,
                 ),
               ),
@@ -532,14 +559,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 MaterialPageRoute(
                   builder: (_) => SettingsScreen(
                     aiService: _aiService,
-                    shizukuService: _actionHandler.shizuku,
                     screenAutomationService: _actionHandler.screenAutomation,
-                    telegramService: _telegramService,
                   ),
                 ),
               );
-              await _actionHandler.shizuku.checkAvailability();
-              if (mounted) setState(() {});
+              final accessibilityReady =
+                  await _actionHandler.screenAutomation.isServiceRunning();
+              if (mounted) {
+                setState(() => _accessibilityReady = accessibilityReady);
+              }
             },
           ),
         ],
@@ -561,6 +589,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             children: [
               // Pill selector switcher
               _buildModeSelector(isDark),
+              _buildStatusStrip(isDark),
 
               // API key warning banner
               if (!_aiService.isConfigured)
@@ -603,10 +632,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             MaterialPageRoute(
                               builder: (_) => SettingsScreen(
                                 aiService: _aiService,
-                                shizukuService: _actionHandler.shizuku,
                                 screenAutomationService:
                                     _actionHandler.screenAutomation,
-                                telegramService: _telegramService,
                               ),
                             ),
                           );
@@ -657,22 +684,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ),
                       ),
                       const SizedBox(width: 10),
-                      Text(
-                        'Thinking...',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: isDark
-                              ? const Color(0xFF9E9BAC)
-                              : const Color(0xFF6C6A7C),
-                          fontWeight: FontWeight.w500,
+                      Expanded(
+                        child: Text(
+                          _taskStatus.isEmpty ? 'Thinking...' : _taskStatus,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: isDark
+                                ? const Color(0xFF9E9BAC)
+                                : const Color(0xFF6C6A7C),
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 8),
                       TextButton.icon(
                         onPressed: () {
                           _actionHandler.cancelTask();
+                          _core.cancel();
+                          _notificationService.cancelOngoingTaskNotification();
                           setState(() {
                             _isLoading = false;
+                            _taskStatus = '';
                           });
                         },
                         icon: const Icon(
@@ -742,7 +776,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   size: 26,
                 ),
                 const SizedBox(width: 12),
-                Text('PrivateAgent', style: headerStyle),
+                Text(AppIdentity.appName, style: headerStyle),
               ],
             ),
           ),
@@ -899,6 +933,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             color: Colors.redAccent.withOpacity(0.7),
                           ),
                           onPressed: () async {
+                            final confirmed = await showConfirmDialog(
+                              context,
+                              title: 'Delete chat?',
+                              message: 'This removes the saved conversation from this phone.',
+                            );
+                            if (!confirmed) return;
                             await ChatHistoryService.deleteSession(session.id);
                             if (isCurrent) {
                               _startNewChat();
@@ -941,6 +981,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ListTile(
             horizontalTitleGap: 8,
             leading: Icon(
+              Icons.lock_outline_rounded,
+              color: isDark ? Colors.grey[400] : Colors.grey[600],
+              size: 20,
+            ),
+            title: Text('Memory', style: textStyle),
+            onTap: () {
+              Navigator.pop(context);
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const MemoryScreen()),
+              );
+            },
+          ),
+          ListTile(
+            horizontalTitleGap: 8,
+            leading: Icon(
               Icons.settings_rounded,
               color: isDark ? Colors.grey[400] : Colors.grey[600],
               size: 20,
@@ -953,9 +1009,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 MaterialPageRoute(
                   builder: (_) => SettingsScreen(
                     aiService: _aiService,
-                    shizukuService: _actionHandler.shizuku,
                     screenAutomationService: _actionHandler.screenAutomation,
-                    telegramService: _telegramService,
                   ),
                 ),
               );
@@ -1049,6 +1103,88 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildStatusStrip(bool isDark) {
+    final provider = _aiService.isLocalModel ? 'Local model' : 'Cloud model';
+    final accessibility = _accessibilityReady
+        ? 'Screen Control on'
+        : 'Screen Control off';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Column(
+        children: [
+          Text(
+            _mode == 'agent'
+                ? 'Agent mode can operate apps on this phone after you confirm sensitive actions.'
+                : 'Chat mode answers questions and does not control the phone.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12,
+              color: isDark ? const Color(0xFF94A3B8) : const Color(0xFF475569),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.center,
+            children: [
+              ActionChip(
+                avatar: Icon(
+                  _aiService.isLocalModel
+                      ? Icons.phone_android_rounded
+                      : Icons.cloud_outlined,
+                  size: 16,
+                ),
+                label: Text(provider),
+                visualDensity: VisualDensity.compact,
+                onPressed: () async {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => SettingsScreen(
+                        aiService: _aiService,
+                        screenAutomationService:
+                            _actionHandler.screenAutomation,
+                      ),
+                    ),
+                  );
+                  if (mounted) setState(() {});
+                },
+              ),
+              ActionChip(
+                avatar: Icon(
+                  _accessibilityReady
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_outlined,
+                  size: 16,
+                ),
+                label: Text(accessibility),
+                visualDensity: VisualDensity.compact,
+                onPressed: () async {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => SettingsScreen(
+                        aiService: _aiService,
+                        screenAutomationService:
+                            _actionHandler.screenAutomation,
+                      ),
+                    ),
+                  );
+                  final ready = await _actionHandler.screenAutomation
+                      .isServiceRunning();
+                  if (mounted) {
+                    setState(() => _accessibilityReady = ready);
+                  }
+                },
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -1198,61 +1334,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ),
             const SizedBox(height: 16),
-            SizedBox(
-              height: 52,
-              child: ListView.builder(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                itemCount: suggestions.length,
-                itemBuilder: (context, index) {
-                  final suggestion = suggestions[index];
-                  return Container(
-                    margin: const EdgeInsets.only(right: 12),
-                    child: InkWell(
-                      onTap: () => _sendMessage(suggestion),
-                      borderRadius: BorderRadius.circular(16),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 12,
-                        ),
-                        decoration: BoxDecoration(
-                          color: isDark
-                              ? const Color(0xFF151D30)
-                              : Colors.white,
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: isDark
-                                ? const Color(0xFF243049).withOpacity(0.4)
-                                : const Color(0xFFE2E8F0),
-                            width: 1.2,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withOpacity(
-                                isDark ? 0.1 : 0.02,
-                              ),
-                              blurRadius: 8,
-                              offset: const Offset(0, 3),
-                            ),
-                          ],
-                        ),
-                        child: Center(
-                          child: Text(
-                            suggestion,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: isDark
-                                  ? const Color(0xFFF8FAFC)
-                                  : const Color(0xFF1E293B),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (final suggestion in suggestions)
+                  ActionChip(
+                    label: Text(suggestion),
+                    onPressed: () => _sendMessage(suggestion),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 28),
+            Text(
+              _mode == 'agent'
+                  ? 'Sensitive actions such as calls, messages, and payments ask for confirmation first.'
+                  : 'Chat stays on this screen. Switch to Agent when you want Odin to operate the phone.',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.4,
+                color: isDark
+                    ? const Color(0xFF94A3B8)
+                    : const Color(0xFF64748B),
               ),
             ),
           ],
@@ -1336,7 +1439,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       decoration: InputDecoration(
                         hintText: _isListening
                             ? 'Listening...'
-                            : 'Type a command...',
+                            : (_mode == 'agent'
+                                ? 'Ask Odin to do something...'
+                                : 'Ask Odin anything...'),
                         hintStyle: TextStyle(
                           fontSize: 13,
                           color: isDark ? Colors.grey[600] : Colors.grey[400],

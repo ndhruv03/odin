@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
+import '../core/memory_policy.dart';
+import 'encrypted_file_store.dart';
 
 class ChatSession {
   final String id;
@@ -48,7 +50,7 @@ class ChatHistoryService {
       final eventId = DateTime.now().microsecondsSinceEpoch;
       final temporary = File('${directory.path}/$eventId.tmp');
       final event = File('${directory.path}/$eventId.json');
-      await temporary.writeAsString(jsonEncode(message), flush: true);
+      await EncryptedFileStore.write(temporary, jsonEncode(message));
       await temporary.rename(event.path);
     } catch (e) {
       print('Error appending overlay chat message: $e');
@@ -70,7 +72,7 @@ class ChatHistoryService {
       final messages = <Map<String, dynamic>>[];
       for (final file in files) {
         try {
-          final decoded = jsonDecode(await file.readAsString());
+          final decoded = jsonDecode(await EncryptedFileStore.read(file));
           messages.add(Map<String, dynamic>.from(decoded as Map));
           await file.delete();
         } catch (_) {
@@ -97,8 +99,9 @@ class ChatHistoryService {
         sessions.insert(0, session); // Newest first
       }
 
+      sessions = _applyRetention(sessions);
       final jsonList = sessions.map((s) => s.toJson()).toList();
-      await file.writeAsString(jsonEncode(jsonList));
+      await EncryptedFileStore.write(file, jsonEncode(jsonList));
     } catch (e) {
       print('Error saving chat session: $e');
     }
@@ -110,17 +113,50 @@ class ChatHistoryService {
       final file = await _localFile;
       if (!await file.exists()) return [];
 
-      final content = await file.readAsString();
+      final content = await EncryptedFileStore.read(file);
       if (content.trim().isEmpty) return [];
 
       final decoded = jsonDecode(content) as List;
-      return decoded
+      final sessions = decoded
           .map((item) => ChatSession.fromJson(item as Map<String, dynamic>))
           .toList();
+      final kept = _applyRetention(sessions);
+      if (kept.length != sessions.length ||
+          kept.any((session) =>
+              session.messages.length !=
+              sessions
+                  .firstWhere((original) => original.id == session.id)
+                  .messages
+                  .length)) {
+        await EncryptedFileStore.write(
+          file,
+          jsonEncode(kept.map((session) => session.toJson()).toList()),
+        );
+      }
+      return kept;
     } catch (e) {
       print('Error loading chat sessions: $e');
       return [];
     }
+  }
+
+  static List<ChatSession> _applyRetention(List<ChatSession> sessions) {
+    final kept = sessions
+        .where((session) => MemoryPolicy.isFresh(session.timestamp))
+        .map((session) {
+          final messages = MemoryPolicy.keepLatest(
+            session.messages,
+            MemoryPolicy.maxMessagesPerSession,
+          );
+          return ChatSession(
+            id: session.id,
+            title: session.title,
+            timestamp: session.timestamp,
+            messages: messages,
+          );
+        })
+        .toList();
+    return MemoryPolicy.keepNewest(kept, MemoryPolicy.maxSessions);
   }
 
   /// Deletes a specific session.
@@ -131,7 +167,7 @@ class ChatHistoryService {
       sessions.removeWhere((s) => s.id == id);
 
       final jsonList = sessions.map((s) => s.toJson()).toList();
-      await file.writeAsString(jsonEncode(jsonList));
+      await EncryptedFileStore.write(file, jsonEncode(jsonList));
     } catch (e) {
       print('Error deleting chat session: $e');
     }

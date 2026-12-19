@@ -4,7 +4,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 import 'dart:ui';
 import '../config/feature_flags.dart';
+import '../config/app_identity.dart';
 import '../services/ai_service.dart';
+import '../services/local_endpoint.dart';
 import '../services/screen_automation_service.dart';
 import 'home_screen.dart';
 
@@ -116,10 +118,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Enable Screen Control'),
-        content: const Text(
+        content: Text(
           'If Android shows “Restricted setting”, open App Info first, tap the '
           'three-dot menu, and choose “Allow restricted settings”. Then return '
-          'and open Accessibility Settings to enable PrivateAgent Screen Control.',
+          'and open Accessibility Settings to enable ${AppIdentity.screenControlLabel}.',
         ),
         actions: [
           TextButton(
@@ -167,10 +169,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         _baseUrlController.text = AiService.nvidiaBaseUrl;
         _modelController.text = AiService.nvidiaDefaultModel;
       } else if (provider == 'ollama') {
-        _baseUrlController.text = 'http://10.0.2.2:11434/v1';
-        _modelController.text = 'gemma2';
+        _baseUrlController.text = LocalEndpoint.ollamaOnDeviceUrl;
+        _modelController.text = 'llama3.2';
       } else if (provider == 'local') {
-        _baseUrlController.text = 'http://10.0.2.2:1234/v1';
+        _baseUrlController.text = LocalEndpoint.lmStudioOnDeviceUrl;
         _modelController.text = 'qwen2.5-7b-instruct';
       } else {
         _baseUrlController.clear();
@@ -228,7 +230,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: const Text(
-                'Configuration validated! Launching PrivateAgent...',
+                'Configuration validated! Launching Odin...',
               ),
               backgroundColor: Colors.indigoAccent,
               behavior: SnackBarBehavior.floating,
@@ -631,7 +633,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           const Spacer(flex: 2),
           // Clean Title
           Text(
-            'PrivateAgent',
+            AppIdentity.appName,
             style: TextStyle(
               fontSize: 38,
               fontWeight: FontWeight.w900,
@@ -641,7 +643,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           ),
           const SizedBox(height: 16),
           Text(
-            'Your local, secure, and smart mobile companion. PrivateAgent can navigate apps, perform operations, and speak with you.',
+            'Odin can chat with you and, in Agent mode, operate apps on this phone after you confirm sensitive actions.',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 15,
@@ -654,8 +656,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           // Custom Sleek Features list
           _buildFeatureCard(
             Icons.vpn_key_outlined,
-            'Local & Private',
-            'Full support for local-first execution. Keys remain encrypted locally.',
+            'Local or cloud models',
+            'Use a local server to keep screen data on your phone or LAN. Cloud models receive the prompts you send.',
             isDark,
           ),
           const SizedBox(height: 12),
@@ -663,6 +665,13 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             Icons.ads_click_rounded,
             'Automated Actions',
             'Can read your screen and perform operations across other apps.',
+            isDark,
+          ),
+          const SizedBox(height: 12),
+          _buildFeatureCard(
+            Icons.verified_user_outlined,
+            'You stay in control',
+            'Chat mode never operates the phone. Agent mode asks before calls, messages, payments, and other sensitive taps.',
             isDark,
           ),
 
@@ -829,7 +838,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                   const SizedBox(height: 12),
                   _buildPermissionCard(
                     'Display Over Other Apps (Floating Bubble)',
-                    'Allows PrivateAgent to show a floating overlay bubble when backgrounded or executing a task so you can monitor progress and execute actions.',
+                    'Allows Odin to show a floating overlay bubble when backgrounded or executing a task so you can monitor progress and execute actions.',
                     Icons.layers_rounded,
                     _isOverlayGranted,
                     _requestOverlayPermission,
@@ -840,7 +849,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                 _buildSectionHeader('OPTIONAL', isDark),
                 _buildPermissionCard(
                   'Notifications',
-                  'Allows PrivateAgent to show ongoing tasks, alerts, and execution updates in your notification tray.',
+                  'Allows Odin to show ongoing tasks, alerts, and execution updates in your notification tray.',
                   Icons.notifications_rounded,
                   _isNotificationsGranted,
                   () => _requestPermission(Permission.notification),

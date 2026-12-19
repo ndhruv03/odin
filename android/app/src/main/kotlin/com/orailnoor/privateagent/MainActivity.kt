@@ -99,25 +99,6 @@ class MainActivity : FlutterActivity() {
                             }
                         }
 
-                        "takeScreenshot" -> {
-                            val service = AgentAccessibilityService.instance
-                            if (service == null) {
-                                result.error("SERVICE_NOT_RUNNING", "Accessibility service is not running", null)
-                            } else {
-                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                                    service.takeScreenshot { base64 ->
-                                        if (base64 != null) {
-                                            result.success(base64)
-                                        } else {
-                                            result.error("SCREENSHOT_FAILED", "Failed to capture screenshot", null)
-                                        }
-                                    }
-                                } else {
-                                    result.error("UNSUPPORTED_VERSION", "Screenshot requires Android 11 (API 30) or higher", null)
-                                }
-                            }
-                        }
-
                         "clickByText" -> {
                             val text = call.argument<String>("text") ?: ""
                             val service = AgentAccessibilityService.instance

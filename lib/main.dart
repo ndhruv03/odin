@@ -74,13 +74,14 @@ class PrivateAgentApp extends StatelessWidget {
   final bool onboardingCompleted;
   const PrivateAgentApp({super.key, required this.onboardingCompleted});
 
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<ThemeMode>(
       valueListenable: themeNotifier,
       builder: (context, ThemeMode currentMode, child) {
         return MaterialApp(
-          title: 'PrivateAgent',
+          title: 'Odin',
           debugShowCheckedModeBanner: false,
           themeMode: currentMode,
           theme: ThemeData(

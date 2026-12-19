@@ -1,14 +1,20 @@
 import '../models/agent_action.dart';
 import '../models/chat_message.dart';
+import 'action_policy.dart';
 import 'app_launcher_service.dart';
 import 'contacts_service.dart';
 import 'communication_service.dart';
 import 'alarm_service.dart';
 import 'system_control_service.dart';
-import 'shizuku_service.dart';
 import 'screen_automation_service.dart';
 import 'task_executor.dart';
 import 'ai_service.dart';
+
+typedef ConfirmCallback = Future<bool> Function(String title, String message);
+typedef ChoiceCallback = Future<String?> Function(
+  String title,
+  List<String> options,
+);
 
 class ActionHandler {
   final AppLauncherService _appLauncher = AppLauncherService();
@@ -16,125 +22,134 @@ class ActionHandler {
   final CommunicationService _communication = CommunicationService();
   final AlarmService _alarm = AlarmService();
   final SystemControlService _systemControl = SystemControlService();
-  final ShizukuService _shizuku = ShizukuService();
   final ScreenAutomationService _screenAutomation = ScreenAutomationService();
 
-  ShizukuService get shizuku => _shizuku;
   ScreenAutomationService get screenAutomation => _screenAutomation;
 
-  /// The currently running task executor, if any
   TaskExecutor? _currentExecutor;
 
-  /// Execute an action and return the result
   Future<AgentActionResult> execute(
     AgentAction action, {
     AiService? aiService,
     void Function(String)? onProgress,
+    ConfirmCallback? confirm,
+    ChoiceCallback? choose,
+    bool isAgentMode = true,
   }) async {
     try {
+      final sanitized = ActionPolicy.sanitize(action);
+      if (!ActionPolicy.shouldExecuteAction(
+        isAgentMode: isAgentMode,
+        action: sanitized,
+      )) {
+        return AgentActionResult(
+          actionType: action.action,
+          success: false,
+          details: 'This action is only available in Agent mode.',
+        );
+      }
+
+      final safeAction = sanitized!;
+      if (ActionPolicy.requiresConfirmation(safeAction.action)) {
+        final approved = await _confirmAction(safeAction, confirm, choose);
+        if (!approved) {
+          return AgentActionResult(
+            actionType: safeAction.action,
+            success: false,
+            details: 'Cancelled.',
+          );
+        }
+      }
+
       String result;
 
-      switch (action.action) {
+      switch (safeAction.action) {
         case 'open_app':
-          result = await _appLauncher.openApp(
-            action.params['app_name'] as String? ?? '',
+          result = await _openApp(
+            safeAction.params['app_name'] as String? ?? '',
+            choose,
           );
           break;
 
         case 'launch_package':
-          final packageName = action.params['package_name'] as String? ?? '';
+          final packageName = safeAction.params['package_name'] as String? ?? '';
           result = await _appLauncher.openPackage(packageName);
           break;
 
         case 'make_call':
-          result = await _communication.makeCall(
-            contactName: action.params['contact_name'] as String?,
-            phoneNumber: action.params['phone_number'] as String?,
-          );
+          result = await _makeCall(safeAction, choose);
           break;
 
         case 'send_sms':
-          result = await _communication.sendSms(
-            contactName: action.params['contact_name'] as String?,
-            phoneNumber: action.params['phone_number'] as String?,
-            message: action.params['message'] as String? ?? '',
-          );
+          result = await _sendSms(safeAction, choose);
           break;
 
         case 'search_contact':
           result = await _contacts.searchAndFormat(
-            action.params['query'] as String? ?? '',
+            safeAction.params['query'] as String? ?? '',
           );
           break;
 
         case 'set_alarm':
           result = await _alarm.setAlarm(
-            hour: (action.params['hour'] as num?)?.toInt() ?? 0,
-            minute: (action.params['minute'] as num?)?.toInt() ?? 0,
-            label: action.params['label'] as String?,
+            hour: (safeAction.params['hour'] as num?)?.toInt() ?? 0,
+            minute: (safeAction.params['minute'] as num?)?.toInt() ?? 0,
+            label: safeAction.params['label'] as String?,
           );
           break;
 
         case 'set_timer':
           result = await _alarm.setTimer(
-            seconds: (action.params['seconds'] as num?)?.toInt() ?? 60,
-            label: action.params['label'] as String?,
+            seconds: (safeAction.params['seconds'] as num?)?.toInt() ?? 60,
+            label: safeAction.params['label'] as String?,
           );
           break;
 
         case 'set_volume':
           result = await _systemControl.setVolume(
-            (action.params['level'] as num?)?.toInt() ?? 50,
+            (safeAction.params['level'] as num?)?.toInt() ?? 50,
           );
           break;
 
         case 'set_brightness':
           result = await _systemControl.setBrightness(
-            (action.params['level'] as num?)?.toInt() ?? 50,
-          );
-          break;
-
-        case 'run_adb_command':
-          result = await _shizuku.runCommand(
-            action.params['command'] as String? ?? '',
+            (safeAction.params['level'] as num?)?.toInt() ?? 50,
           );
           break;
 
         case 'send_email':
           result = await _communication.sendEmail(
-            to: action.params['to'] as String? ?? '',
-            subject: action.params['subject'] as String?,
-            body: action.params['body'] as String?,
+            to: safeAction.params['to'] as String? ?? '',
+            subject: safeAction.params['subject'] as String?,
+            body: safeAction.params['body'] as String?,
           );
           break;
 
         case 'open_url':
           result = await _appLauncher.openUrl(
-            action.params['url'] as String? ?? '',
+            safeAction.params['url'] as String? ?? '',
           );
           break;
-
-        // ─── Screen Automation Actions ────────────────────────
 
         case 'read_screen':
           result = await _screenAutomation.getScreenDescription();
           break;
 
         case 'click_element':
-          final text = action.params['text'] as String? ?? '';
+          final text = safeAction.params['text'] as String? ?? '';
           final success = await _screenAutomation.clickByText(text);
           result = success ? 'Clicked "$text"' : 'Could not find "$text" to click';
           break;
 
         case 'type_on_screen':
-          final text = action.params['text'] as String? ?? '';
-          final hint = action.params['field_hint'] as String?;
+          final text = safeAction.params['text'] as String? ?? '';
+          final hint = safeAction.params['field_hint'] as String?;
           final success = await _screenAutomation.typeText(text, fieldHint: hint);
           result = success ? 'Typed "$text"' : 'Could not type into field';
           break;
 
         case 'scroll_screen':
-          final direction = action.params['direction'] as String? ?? 'down';
+          final direction = safeAction.params['direction'] as String? ?? 'down';
           final success = await _screenAutomation.scroll(direction);
           result = success ? 'Scrolled $direction' : 'Could not scroll';
           break;
@@ -144,10 +159,8 @@ class ActionHandler {
           result = success ? 'Pressed back' : 'Could not press back';
           break;
 
-        // ─── Multi-Step Task Execution ────────────────────────
-
         case 'execute_task':
-          final goal = action.params['goal'] as String? ?? action.response;
+          final goal = safeAction.params['goal'] as String? ?? safeAction.response;
           if (aiService == null) {
             result = 'AI service not available for task execution.';
             break;
@@ -156,19 +169,20 @@ class ActionHandler {
             aiService: aiService,
             screenService: _screenAutomation,
             appLauncher: _appLauncher,
-            shizukuService: _shizuku,
             onProgress: onProgress,
+            confirmSensitive: confirm,
+            chooseOption: choose,
           );
           result = await _currentExecutor!.executeTask(goal);
           _currentExecutor = null;
           break;
 
         default:
-          result = action.response;
+          result = safeAction.response;
       }
 
       return AgentActionResult(
-        actionType: action.action,
+        actionType: safeAction.action,
         success: true,
         details: result,
       );
@@ -181,7 +195,121 @@ class ActionHandler {
     }
   }
 
-  /// Cancel the currently running task
+  Future<bool> _confirmAction(
+    AgentAction action,
+    ConfirmCallback? confirm,
+    ChoiceCallback? choose,
+  ) async {
+    if (confirm == null) return false;
+
+    switch (action.action) {
+      case 'make_call':
+        final resolved = await _resolvePhone(action, choose);
+        if (resolved == null) return false;
+        return confirm('Place call?', 'Call $resolved?');
+      case 'send_sms':
+        final resolved = await _resolvePhone(action, choose);
+        if (resolved == null) return false;
+        final message = action.params['message'] as String? ?? '';
+        return confirm(
+          'Open SMS composer?',
+          'Open a message to $resolved with:\n$message\n\nOdin will not tap Send automatically.',
+        );
+      case 'search_contact':
+        return confirm(
+          'Search contacts?',
+          'Look up contacts matching "${action.params['query'] ?? ''}"?',
+        );
+      case 'execute_task':
+        return confirm(
+          'Start phone control?',
+          'Odin will read the screen and operate other apps to complete:\n${action.params['goal'] ?? action.response}',
+        );
+      case 'open_url':
+        return confirm('Open URL?', '${action.params['url'] ?? ''}');
+      case 'send_email':
+        return confirm('Open email?', 'Compose email to ${action.params['to'] ?? ''}');
+      case 'launch_package':
+        return confirm(
+          'Launch app?',
+          'Open package ${action.params['package_name'] ?? ''}?',
+        );
+      default:
+        return confirm('Confirm action', 'Run ${action.action}?');
+    }
+  }
+
+  Future<String?> _resolvePhone(AgentAction action, ChoiceCallback? choose) async {
+    final phoneNumber = action.params['phone_number'] as String?;
+    if (phoneNumber != null && phoneNumber.trim().isNotEmpty) {
+      return phoneNumber.trim();
+    }
+
+    final contactName = action.params['contact_name'] as String?;
+    if (contactName == null || contactName.trim().isEmpty) return null;
+
+    final matches = await _contacts.searchContacts(contactName);
+    final withPhones = matches.where((c) => c.phones.isNotEmpty).toList();
+    if (withPhones.isEmpty) return null;
+    if (withPhones.length == 1 || choose == null) {
+      return '${withPhones.first.displayName} (${withPhones.first.phones.first.number})';
+    }
+
+    final options = withPhones
+        .map((c) => '${c.displayName} (${c.phones.first.number})')
+        .toList();
+    return choose('Choose a contact', options);
+  }
+
+  Future<String> _openApp(String appName, ChoiceCallback? choose) async {
+    final matches = await _appLauncher.searchApps(appName);
+    if (matches.isEmpty) {
+      return 'Could not find app "$appName". Try being more specific.';
+    }
+    if (matches.length == 1 || choose == null) {
+      return _appLauncher.openApp(appName);
+    }
+
+    final exact = matches.where(
+      (app) => app.name.toLowerCase() == appName.toLowerCase(),
+    );
+    if (exact.length == 1) {
+      return _appLauncher.openApp(exact.first.name);
+    }
+
+    final selected = await choose(
+      'Choose an app',
+      matches.map((app) => app.name).toList(),
+    );
+    if (selected == null) return 'Cancelled.';
+    return _appLauncher.openApp(selected);
+  }
+
+  Future<String> _makeCall(AgentAction action, ChoiceCallback? choose) async {
+    final resolved = await _resolvePhone(action, choose);
+    if (resolved == null) {
+      return 'Could not resolve a phone number.';
+    }
+    final number = RegExp(r'\(([^)]+)\)\s*$').firstMatch(resolved)?.group(1) ??
+        action.params['phone_number'] as String? ??
+        resolved;
+    return _communication.makeCall(phoneNumber: number);
+  }
+
+  Future<String> _sendSms(AgentAction action, ChoiceCallback? choose) async {
+    final resolved = await _resolvePhone(action, choose);
+    if (resolved == null) {
+      return 'Could not resolve a phone number.';
+    }
+    final number = RegExp(r'\(([^)]+)\)\s*$').firstMatch(resolved)?.group(1) ??
+        action.params['phone_number'] as String? ??
+        resolved;
+    return _communication.sendSms(
+      phoneNumber: number,
+      message: action.params['message'] as String? ?? '',
+    );
+  }
+
   void cancelTask() {
     _currentExecutor?.cancel();
   }

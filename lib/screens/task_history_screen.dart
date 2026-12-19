@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../services/task_history_logger.dart';
+import '../widgets/confirm_dialogs.dart';
 
 class TaskHistoryScreen extends StatefulWidget {
   const TaskHistoryScreen({super.key});
@@ -32,28 +33,14 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
   }
 
   Future<void> _clearHistory() async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Clear Task History'),
-        content: const Text('Are you sure you want to delete all task history?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Clear', style: TextStyle(color: Colors.red)),
-          ),
-        ],
-      ),
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Delete task history?',
+      message: 'This removes saved task traces from this phone.',
     );
-
-    if (confirm == true) {
-      await TaskHistoryLogger.clearHistory();
-      _loadHistory();
-    }
+    if (!confirmed) return;
+    await TaskHistoryLogger.clearHistory();
+    _loadHistory();
   }
 
   Color _getStatusColor(String status) {
@@ -86,10 +73,14 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('Task History (${_history.length})'),
+        title: const Text(
+          'Task history',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
         actions: [
           IconButton(
-            icon: const Icon(Icons.delete),
+            tooltip: 'Delete task history',
+            icon: const Icon(Icons.delete_outline_rounded),
             onPressed: _history.isEmpty ? null : _clearHistory,
           ),
         ],
@@ -97,7 +88,15 @@ class _TaskHistoryScreenState extends State<TaskHistoryScreen> {
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : _history.isEmpty
-              ? const Center(child: Text('No task history found.'))
+              ? const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(32),
+                    child: Text(
+                      'No automation tasks yet. Agent tasks will show up here after they finish.',
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                )
               : Column(
                   children: [
                     if (_analytics != null && _analytics!['totalTasks'] > 0)

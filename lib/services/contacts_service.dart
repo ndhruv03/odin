@@ -13,9 +13,15 @@ class ContactsService {
     );
 
     final lowerQuery = query.toLowerCase();
-    return contacts.where((c) {
+    final matches = contacts.where((c) {
       return c.displayName.toLowerCase().contains(lowerQuery);
     }).toList();
+    matches.sort((a, b) {
+      final aExact = a.displayName.toLowerCase() == lowerQuery ? 0 : 1;
+      final bExact = b.displayName.toLowerCase() == lowerQuery ? 0 : 1;
+      return aExact.compareTo(bExact);
+    });
+    return matches;
   }
 
   /// Get phone number for a contact name. Returns the first match.

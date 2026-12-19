@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import '../models/saved_skill.dart';
+import '../core/memory_policy.dart';
+import 'encrypted_file_store.dart';
 
 class SkillMemoryService {
   List<SavedSkill> _skills = [];
@@ -20,22 +22,40 @@ class SkillMemoryService {
         _isLoaded = true;
         return;
       }
-      final lines = await file.readAsLines();
+      final content = await EncryptedFileStore.read(file);
+      final lines = content.split('\n');
       _skills = lines
           .where((line) => line.trim().isNotEmpty)
           .map((line) => SavedSkill.fromJson(jsonDecode(line) as Map<String, dynamic>))
           .toList();
+      final before = _skills.length;
+      _applyRetention();
       _isLoaded = true;
+      if (_skills.length != before) {
+        await _saveAllSkills();
+      }
     } catch (e) {
       print('Failed to load skills: $e');
     }
   }
 
+  void _applyRetention() {
+    _skills.removeWhere((skill) => !MemoryPolicy.isFresh(skill.lastUsed));
+    _skills.sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
+    if (_skills.length > MemoryPolicy.maxSkills) {
+      _skills = _skills.take(MemoryPolicy.maxSkills).toList();
+    }
+  }
+
   Future<void> _saveAllSkills() async {
     try {
+      _applyRetention();
       final file = await _localFile;
       final lines = _skills.map((s) => jsonEncode(s.toJson())).join('\n');
-      await file.writeAsString(lines + (lines.isNotEmpty ? '\n' : ''));
+      await EncryptedFileStore.write(
+        file,
+        lines + (lines.isNotEmpty ? '\n' : ''),
+      );
     } catch (e) {
       print('Failed to save skills: $e');
     }
@@ -54,6 +74,42 @@ class SkillMemoryService {
     final intersection = setA.intersection(setB).length;
     final union = setA.union(setB).length;
     return intersection / union;
+  }
+
+  Future<List<SavedSkill>> listSkills() async {
+    await _loadSkills();
+    return List<SavedSkill>.from(_skills);
+  }
+
+  Future<void> deleteSkill(String skillId) async {
+    await _loadSkills();
+    _skills.removeWhere((skill) => skill.id == skillId);
+    await _saveAllSkills();
+  }
+
+  Future<List<String>> relevantHints(String taskGoal) async {
+    await _loadSkills();
+    if (_skills.isEmpty) return const [];
+
+    final queryKeywords = _extractKeywords(taskGoal);
+    final scored = _skills
+        .map(
+          (skill) => (
+            skill: skill,
+            score: _jaccardSimilarity(queryKeywords, skill.taskKeywords),
+          ),
+        )
+        .where((item) => item.score >= 0.35)
+        .toList()
+      ..sort((a, b) => b.score.compareTo(a.score));
+
+    return scored
+        .take(2)
+        .map(
+          (item) =>
+              '- ${item.skill.task} (${item.skill.successCount} successful runs)',
+        )
+        .toList(growable: false);
   }
 
   Future<SavedSkill?> findSkill(String taskGoal) async {
@@ -106,6 +162,19 @@ class SkillMemoryService {
     );
     _skills.add(newSkill);
     await _saveAllSkills();
+  }
+
+  Future<void> clearAll() async {
+    _skills = [];
+    _isLoaded = true;
+    try {
+      final file = await _localFile;
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (e) {
+      print('Failed to clear skills: $e');
+    }
   }
 
   Future<void> recordFailure(String skillId) async {

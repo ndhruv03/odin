@@ -7,7 +7,6 @@
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.SEND_SMS" />
-    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
@@ -45,9 +44,12 @@
     </queries>
 
     <application
-        android:label="PrivateAgent"
+        android:label="Odin"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@xml/network_security_config">
 
         <activity
             android:name=".MainActivity"
@@ -68,28 +70,17 @@
             </intent-filter>
         </activity>
 
-        <receiver android:name=".BackgroundEngineReceiver" android:exported="true">
+        <receiver android:name=".BackgroundEngineReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="com.orailnoor.privateagent.REGISTER_BACKGROUND_CHANNELS" />
             </intent-filter>
         </receiver>
 
-        <!-- Provide required meta-data for flutter -->
-
-        <!-- Shizuku provider (optional - only works when Shizuku is installed) -->
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-
         <!-- Accessibility Service for screen reading and UI automation -->
         <service
             android:name=".AgentAccessibilityService"
             android:exported="true"
-            android:label="PrivateAgent Screen Control"
+            android:label="Odin Screen Control"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

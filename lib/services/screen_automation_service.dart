@@ -1,6 +1,9 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'dart:async';
 import 'dart:developer' as developer;
+import '../config/app_identity.dart';
+import 'screen_redactor.dart';
 
 /// Dart bridge to the native AccessibilityService.
 /// Provides screen reading, UI element interaction, and gesture control.
@@ -24,8 +27,12 @@ class ScreenAutomationService {
     try {
       return await _invoke<bool>('ping') ?? false;
     } catch (e) {
-      developer.log('Accessibility channel readiness check failed: $e',
-          name: 'PrivateAgent');
+      if (kDebugMode) {
+        developer.log(
+          'Accessibility channel readiness check failed: $e',
+          name: AppIdentity.appName,
+        );
+      }
       return false;
     }
   }
@@ -69,17 +76,6 @@ class ScreenAutomationService {
     }
   }
 
-  /// Take a screenshot and return it as a Base64 encoded string.
-  /// Note: Requires Android 11 (API 30) or higher.
-  Future<String?> takeScreenshot() async {
-    try {
-      final result = await _channel.invokeMethod<String>('takeScreenshot');
-      return result;
-    } catch (e) {
-      return null;
-    }
-  }
-
   /// Get a simplified text description of the current screen for the LLM
   Future<String> getScreenDescription() async {
     final nodes = await dumpScreen();
@@ -105,8 +101,13 @@ class ScreenAutomationService {
       final isClickable = node['isClickable'] == true;
       final isEditable = node['isEditable'] == true;
       final isScrollable = node['isScrollable'] == true;
+      final isPassword = node['isPassword'] == true;
 
-      String displayText = text.isNotEmpty ? text : desc;
+      String displayText = ScreenRedactor.redactNodeText(
+        text: text.isNotEmpty ? text : desc,
+        isPassword: isPassword,
+        contentDescription: desc,
+      );
       if (displayText.isEmpty && !isClickable && !isEditable && !isScrollable) {
         continue; // Skip empty non-interactive nodes
       }
@@ -137,7 +138,7 @@ class ScreenAutomationService {
       count++;
     }
 
-    return buffer.toString();
+    return ScreenRedactor.redact(buffer.toString());
   }
 
   /// Get a highly compressed text description of the screen for the LLM
@@ -165,8 +166,13 @@ class ScreenAutomationService {
       final isClickable = node['isClickable'] == true;
       final isEditable = node['isEditable'] == true;
       final isScrollable = node['isScrollable'] == true;
+      final isPassword = node['isPassword'] == true;
 
-      String displayText = text.isNotEmpty ? text : desc;
+      String displayText = ScreenRedactor.redactNodeText(
+        text: text.isNotEmpty ? text : desc,
+        isPassword: isPassword,
+        contentDescription: desc,
+      );
       final lowerText = displayText.toLowerCase();
       
       // Skip status bar items and internal controls
@@ -232,8 +238,13 @@ class ScreenAutomationService {
     }
 
     final screenString = buffer.toString();
-    developer.log('Screen Dump Extracted:\n$screenString', name: 'ScreenAutomation');
-    return screenString;
+    if (kDebugMode) {
+      developer.log(
+        'Screen Dump Extracted:\n$screenString',
+        name: 'ScreenAutomation',
+      );
+    }
+    return ScreenRedactor.redact(screenString);
   }
 
   /// Click an element by its visible text

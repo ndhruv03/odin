@@ -1,8 +1,15 @@
 import 'dart:convert';
 import 'dart:developer' as developer;
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../config/app_identity.dart';
 import '../models/agent_action.dart';
+import '../core/context_budget.dart';
+import '../core/prompts.dart';
+import 'action_policy.dart';
+import 'local_endpoint.dart';
+import 'secure_store.dart';
 
 class AiResponse {
   final String content;
@@ -18,7 +25,7 @@ class AiService {
 
   /// Free, general-purpose chat endpoints verified in NVIDIA's NIM catalog.
   /// The live /models response is intersected with this list so unavailable or
-  /// non-chat models never appear in PrivateAgent's NVIDIA model picker.
+  /// non-chat models never appear in Odin's NVIDIA model picker.
   static const List<String> nvidiaFreeChatModels = [
     'z-ai/glm-5.2',
     'nvidia/nemotron-3-nano-30b-a3b',
@@ -59,55 +66,22 @@ class AiService {
   bool _useSystemPrompt = true;
   final List<Map<String, String>> _conversationHistory = [];
 
-  static const String _systemPrompt = '''
-You are PrivateAgent, a helpful AI assistant that controls an Android phone. You can perform device actions and also have normal conversations.
+  static const String _systemPrompt = AssistantPrompts.agent;
+  static const String _chatSystemPrompt = AssistantPrompts.chat;
 
-When the user wants to perform a device action, you MUST respond with ONLY a JSON object (no markdown, no code fences, no extra text) in this exact format:
-{"action": "action_name", "params": {"key": "value"}, "response": "What you say to the user"}
-
-Available actions and their params:
-
-SIMPLE ACTIONS (single step only):
-- open_app: {"app_name": "YouTube"} - ONLY use this when the user JUST wants to open an app and nothing else
-- make_call: {"contact_name": "Mom"} OR {"phone_number": "1234567890"} - Makes a phone call
-- send_sms: {"contact_name": "John", "message": "Hello"} OR {"phone_number": "123", "message": "Hi"} - Sends SMS
-- search_contact: {"query": "John"} - Searches contacts
-- set_alarm: {"hour": 7, "minute": 30, "label": "Wake up"} - Sets an alarm
-- set_volume: {"level": 50} - Sets volume (0-100)
-- set_brightness: {"level": 50} - Sets brightness (0-100)
-- read_screen: {} - Read what's currently on the screen
-- press_back: {} - Press the back button
-
-MULTI-STEP TASK (for anything that requires more than one action):
-- execute_task: {"goal": "description of the full task"} - Automatically reads screen, taps, scrolls, types step by step
-
-CRITICAL RULES:
-1. If the user request contains "and" or involves MULTIPLE steps (open + search, open + send, open + find, etc.), you MUST use execute_task. NEVER use open_app for these.
-2. execute_task handles everything: opening apps, finding elements, clicking, typing, scrolling.
-
-Examples of when to use execute_task:
-- "Create a new alarm for 7 AM" → execute_task with goal "Create a new alarm for 7 AM"
-- "Go to YouTube and search for cats" → execute_task
-- "Open WhatsApp and send hello to John" → execute_task
-- "Open Settings and turn on WiFi" → execute_task
-- "Search for restaurants on Google Maps" → execute_task
-
-Examples of when to use open_app:
-- "Open YouTube" → open_app (just opening, no further action)
-- "Open Settings" → open_app (just opening)
-
-For normal conversation (questions, chat, info requests), just respond with plain text naturally.
-''';
-
-  static const String _chatSystemPrompt = '''
-You are PrivateAgent, a helpful conversational AI assistant. 
-Provide direct, natural, and friendly text responses. You cannot perform device actions or run tools. 
-Answer questions, explain concepts, brainstorm, write emails/messages, and chat with the user in plain text or markdown format.
-''';
+  http.Client? _inFlightClient;
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
-    _apiKey = prefs.getString('api_key');
+    _apiKey = await SecureStore.readApiKey();
+    final legacyKey = prefs.getString('api_key');
+    if ((_apiKey == null || _apiKey!.isEmpty) &&
+        legacyKey != null &&
+        legacyKey.isNotEmpty) {
+      _apiKey = legacyKey;
+      await SecureStore.writeApiKey(legacyKey);
+      await prefs.remove('api_key');
+    }
     _baseUrl = prefs.getString('api_base_url') ?? _defaultBaseUrl;
     _model = prefs.getString('api_model') ?? _defaultModel;
     _maxSteps = prefs.getInt('api_max_steps') ?? 15;
@@ -132,7 +106,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     }
 
     _apiKey = cleanApiKey;
-    await prefs.setString('api_key', cleanApiKey);
+    await SecureStore.writeApiKey(cleanApiKey);
+    await prefs.remove('api_key');
 
     if (baseUrl != null && baseUrl.isNotEmpty) {
       _baseUrl = baseUrl;
@@ -173,17 +148,28 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     await prefs.setBool('api_use_system_prompt', useSystemPrompt);
   }
 
-  bool get isConfigured => _apiKey != null && _apiKey!.isNotEmpty;
+  bool get isLocalModel => LocalEndpoint.isLocalHost(_baseUrl);
+  bool get requiresApiKey => LocalEndpoint.requiresApiKey(_baseUrl);
+  bool get isConfigured {
+    if (_baseUrl.isEmpty || _model.isEmpty) return false;
+    if (!LocalEndpoint.isAllowedBaseUrl(_baseUrl)) return false;
+    if (requiresApiKey) return _apiKey != null && _apiKey!.isNotEmpty;
+    return true;
+  }
+
   String get baseUrl => _baseUrl;
   String get model => _model;
   String get apiKey => _apiKey ?? '';
-  int get maxSteps => _disableMaxSteps ? 999 : _maxSteps;
+  int get maxSteps => _disableMaxSteps ? 50 : _maxSteps;
+  double get taskTemperature => _temperature > 0.4 ? 0.4 : _temperature;
   int get rawMaxSteps => _maxSteps; // For the slider UI
   bool get disableMaxSteps => _disableMaxSteps;
   double get temperature => _temperature;
   int get maxTokens => _maxTokens;
   bool get useScreenCompression => _useScreenCompression;
   bool get useSystemPrompt => _useSystemPrompt;
+  String get agentSystemPrompt => _systemPrompt;
+  String get chatSystemPrompt => _chatSystemPrompt;
 
   int get _effectiveMaxTokens {
     // GLM is a reasoning model. With the app's 1,024-token default it can
@@ -200,26 +186,85 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     _conversationHistory.clear();
   }
 
+  void cancelInFlight() {
+    _inFlightClient?.close();
+    _inFlightClient = null;
+  }
+
+  void _debugLog(String message) {
+    if (kDebugMode) {
+      developer.log(message, name: AppIdentity.appName);
+    }
+  }
+
+  Map<String, String> _headers() {
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'HTTP-Referer': 'https://github.com/orailnoor/private-agent',
+      'X-Title': AppIdentity.appName,
+    };
+    final key = _apiKey ?? '';
+    if (key.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $key';
+    } else if (isLocalModel) {
+      headers['Authorization'] = 'Bearer local';
+    }
+    return headers;
+  }
+
+  void _ensureReady() {
+    if (!LocalEndpoint.isAllowedBaseUrl(_baseUrl)) {
+      throw Exception(
+        'This API URL is blocked. Use HTTPS, or HTTP only for a local/LAN model server.',
+      );
+    }
+    if (requiresApiKey && (_apiKey == null || _apiKey!.isEmpty)) {
+      throw Exception('API Key is not configured. Please go to Settings.');
+    }
+  }
+
+  String _chatCompletionsUrl() {
+    var requestUrl = _baseUrl;
+    if (!requestUrl.endsWith('/chat/completions')) {
+      requestUrl = requestUrl.endsWith('/')
+          ? '${requestUrl}chat/completions'
+          : '$requestUrl/chat/completions';
+    }
+    return requestUrl;
+  }
+
+  List<Map<String, String>> _withSystemPrompt(
+    String systemPrompt,
+    List<Map<String, String>> messages,
+  ) {
+    return [
+      if (_useSystemPrompt) {'role': 'system', 'content': systemPrompt},
+      ...messages,
+    ];
+  }
+
   void addHistoryMessage(String role, String content) {
-    _conversationHistory.add({'role': role, 'content': content});
-    if (_conversationHistory.length > 20) {
-      _conversationHistory.removeRange(0, _conversationHistory.length - 20);
+    _conversationHistory.add({
+      'role': role,
+      'content': ContextBudget.clip(content, ContextBudget.maxTurnChars),
+    });
+    _trimHistory();
+  }
+
+  void _trimHistory() {
+    if (_conversationHistory.length > ContextBudget.maxTurns) {
+      _conversationHistory.removeRange(
+        0,
+        _conversationHistory.length - ContextBudget.maxTurns,
+      );
     }
   }
 
   /// Send a message to the AI and get a response.
   Future<String> sendMessage(String message, {bool isAgentMode = true}) async {
-    if (_apiKey == null || _apiKey!.isEmpty) {
-      throw Exception('API Key is not configured. Please go to Settings.');
-    }
+    _ensureReady();
 
-    // Add ONLY the text to the persistent conversation history to save tokens.
-    _conversationHistory.add({'role': 'user', 'content': message});
-
-    // Keep conversation history manageable (last 20 messages)
-    if (_conversationHistory.length > 20) {
-      _conversationHistory.removeRange(0, _conversationHistory.length - 20);
-    }
+    addHistoryMessage('user', message);
 
     try {
       // Build the prompt including system instructions
@@ -247,28 +292,17 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         'max_tokens': _effectiveMaxTokens,
       });
 
-      developer.log(
-        'API Request: $requestUrl\n$requestBody',
-        name: 'AiService',
-      );
+      _debugLog('API Request: $requestUrl');
 
       final response = await http
           .post(
             Uri.parse(requestUrl),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $_apiKey',
-              'HTTP-Referer': 'https://github.com/orailnoor/private-agent',
-              'X-Title': 'PrivateAgent',
-            },
+            headers: _headers(),
             body: requestBody,
           )
           .timeout(const Duration(minutes: 30));
 
-      developer.log(
-        'API Response [${response.statusCode}]: ${response.body}',
-        name: 'AiService',
-      );
+      _debugLog('API Response [${response.statusCode}]');
 
       if (response.statusCode != 200) {
         String errorMessage = response.body;
@@ -307,10 +341,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         );
       }
 
-      _conversationHistory.add({
-        'role': 'assistant',
-        'content': assistantMessage,
-      });
+      addHistoryMessage('assistant', assistantMessage);
 
       return assistantMessage;
     } catch (e) {
@@ -324,46 +355,89 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
     String message, {
     bool isAgentMode = true,
   }) async* {
-    if (_apiKey == null || _apiKey!.isEmpty) {
-      throw Exception('API Key is not configured. Please go to Settings.');
+    _ensureReady();
+    addHistoryMessage('user', message);
+
+    final visible = StringBuffer();
+    await for (final chunk in streamPreparedMessages(
+      systemPrompt: isAgentMode ? _systemPrompt : _chatSystemPrompt,
+      messages: List<Map<String, String>>.from(_conversationHistory),
+    )) {
+      visible.write(chunk);
+      yield chunk;
     }
+    addHistoryMessage('assistant', visible.toString());
+  }
 
-    _conversationHistory.add({'role': 'user', 'content': message});
-
-    if (_conversationHistory.length > 20) {
-      _conversationHistory.removeRange(0, _conversationHistory.length - 20);
-    }
-
+  Future<AiResponse> sendPreparedMessages({
+    required String systemPrompt,
+    required List<Map<String, String>> messages,
+  }) async {
+    _ensureReady();
+    final payload = _withSystemPrompt(systemPrompt, messages);
+    final client = http.Client();
+    _inFlightClient = client;
     try {
-      final systemPrompt = isAgentMode ? _systemPrompt : _chatSystemPrompt;
-      final messages = [
-        if (_useSystemPrompt) {'role': 'system', 'content': systemPrompt},
-        ..._conversationHistory,
-      ];
+      final response = await client
+          .post(
+            Uri.parse(_chatCompletionsUrl()),
+            headers: _headers(),
+            body: jsonEncode({
+              'model': _model,
+              'messages': payload,
+              'temperature': _temperature,
+              'max_tokens': _effectiveMaxTokens,
+            }),
+          )
+          .timeout(const Duration(minutes: 30));
 
-      String requestUrl = _baseUrl;
-      if (requestUrl.endsWith('/chat/completions')) {
-        requestUrl = requestUrl;
-      } else {
-        if (requestUrl.endsWith('/')) {
-          requestUrl = '${requestUrl}chat/completions';
-        } else {
-          requestUrl = '$requestUrl/chat/completions';
-        }
+      if (response.statusCode != 200) {
+        throw Exception('API error (${response.statusCode}): ${response.body}');
       }
 
-      final client = http.Client();
-      final request = http.Request('POST', Uri.parse(requestUrl));
-      request.headers.addAll({
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $_apiKey',
-        'HTTP-Referer': 'https://github.com/orailnoor/private-agent',
-        'X-Title': 'PrivateAgent',
-      });
+      final data = jsonDecode(response.body);
+      if (data is! Map<String, dynamic> || !data.containsKey('choices')) {
+        throw Exception('Unexpected API response format: $data');
+      }
 
+      var content = data['choices'][0]['message']['content'] as String;
+      content = content
+          .replaceAll(RegExp(r'<think>.*?</think>', dotAll: true), '')
+          .trim();
+      if (content.isEmpty) {
+        throw Exception(
+          'API returned an empty response. This may be due to rate limits or API instability.',
+        );
+      }
+
+      var tokens = 0;
+      if (data['usage'] is Map && data['usage']['total_tokens'] != null) {
+        tokens = data['usage']['total_tokens'] as int;
+      }
+      return AiResponse(content, tokens);
+    } finally {
+      client.close();
+      if (identical(_inFlightClient, client)) {
+        _inFlightClient = null;
+      }
+    }
+  }
+
+  Stream<String> streamPreparedMessages({
+    required String systemPrompt,
+    required List<Map<String, String>> messages,
+  }) async* {
+    _ensureReady();
+    final payload = _withSystemPrompt(systemPrompt, messages);
+    final client = http.Client();
+    _inFlightClient = client;
+
+    try {
+      final request = http.Request('POST', Uri.parse(_chatCompletionsUrl()));
+      request.headers.addAll(_headers());
       request.body = jsonEncode({
         'model': _model,
-        'messages': messages,
+        'messages': payload,
         'temperature': _temperature,
         'max_tokens': _effectiveMaxTokens,
         'stream': true,
@@ -375,25 +449,11 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
 
       if (response.statusCode != 200) {
         final body = await response.stream.bytesToString();
-        String errorMessage = body;
-        try {
-          final decoded = jsonDecode(body);
-          if (decoded is Map<String, dynamic>) {
-            if (decoded['error'] is Map<String, dynamic>) {
-              errorMessage = decoded['error']['message']?.toString() ?? body;
-            } else if (decoded['error'] is String) {
-              errorMessage = decoded['error'];
-            }
-          }
-        } catch (_) {}
-        client.close();
-        throw Exception('API error (${response.statusCode}): $errorMessage');
+        throw Exception('API error (${response.statusCode}): $body');
       }
 
       final accumulatedContent = StringBuffer();
-      bool inThinkBlock = false;
-
-      // Listen to response stream
+      var inThinkBlock = false;
       final lineStream = response.stream
           .transform(utf8.decoder)
           .transform(const LineSplitter());
@@ -401,78 +461,65 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       await for (final line in lineStream) {
         final trimmedLine = line.trim();
         if (trimmedLine.isEmpty) continue;
-        if (trimmedLine.startsWith('data:')) {
-          final dataStr = trimmedLine.substring(5).trim();
-          if (dataStr == '[DONE]') break;
-          try {
-            final json = jsonDecode(dataStr);
-            if (json is Map && json['choices'] is List) {
-              final choices = json['choices'] as List;
-              if (choices.isNotEmpty) {
-                final choice = choices[0];
-                if (choice is! Map) continue;
-                final rawDelta = choice['delta'];
-                final delta = rawDelta is Map ? rawDelta : const {};
-                final rawContent = delta['content'];
-                if (rawContent is String && rawContent.isNotEmpty) {
-                  final content = rawContent;
-                  accumulatedContent.write(content);
-
-                  // Handle <think> block stripping on the fly for better stream styling
-                  if (content.contains('<think>')) {
-                    inThinkBlock = true;
-                    // If there is text before <think>, yield it
-                    final parts = content.split('<think>');
-                    if (parts[0].isNotEmpty) {
-                      yield parts[0];
-                    }
-                  } else if (content.contains('</think>')) {
-                    inThinkBlock = false;
-                    // If there is text after </think>, yield it
-                    final parts = content.split('</think>');
-                    if (parts.length > 1 && parts[1].isNotEmpty) {
-                      yield parts[1];
-                    }
-                  } else if (!inThinkBlock) {
-                    yield content;
-                  }
-                }
-                if (choice['finish_reason'] != null) break;
+        if (!trimmedLine.startsWith('data:')) continue;
+        final dataStr = trimmedLine.substring(5).trim();
+        if (dataStr == '[DONE]') break;
+        try {
+          final json = jsonDecode(dataStr);
+          if (json is Map && json['choices'] is List) {
+            final choices = json['choices'] as List;
+            if (choices.isEmpty) continue;
+            final choice = choices[0];
+            if (choice is! Map) continue;
+            final rawDelta = choice['delta'];
+            final delta = rawDelta is Map ? rawDelta : const {};
+            final rawContent = delta['content'];
+            if (rawContent is String && rawContent.isNotEmpty) {
+              accumulatedContent.write(rawContent);
+              if (rawContent.contains('<think>')) {
+                inThinkBlock = true;
+                final parts = rawContent.split('<think>');
+                if (parts[0].isNotEmpty) yield parts[0];
+              } else if (rawContent.contains('</think>')) {
+                inThinkBlock = false;
+                final parts = rawContent.split('</think>');
+                if (parts.length > 1 && parts[1].isNotEmpty) yield parts[1];
+              } else if (!inThinkBlock) {
+                yield rawContent;
               }
             }
-          } catch (_) {
-            // Ignore incomplete chunks
+            if (choice['finish_reason'] != null) break;
           }
+        } catch (_) {
+          // Ignore incomplete chunks
         }
       }
 
-      client.close();
-
-      // Clean up final accumulated response and add to history
-      String finalResponse = accumulatedContent.toString().trim();
-      finalResponse = finalResponse
+      final finalResponse = accumulatedContent
+          .toString()
           .replaceAll(RegExp(r'<think>.*?</think>', dotAll: true), '')
           .trim();
-
       if (finalResponse.isEmpty) {
         throw Exception(
           'The model finished without a visible answer. Increase Max Tokens '
           'or try another NVIDIA model.',
         );
       }
-      _conversationHistory.add({'role': 'assistant', 'content': finalResponse});
     } catch (e) {
       if (e is Exception) rethrow;
       throw Exception('Network error: $e');
+    } finally {
+      client.close();
+      if (identical(_inFlightClient, client)) {
+        _inFlightClient = null;
+      }
     }
   }
 
   /// Send a task execution message — no conversation history, low temperature, limited tokens.
   /// This is much faster and cheaper than sendMessage.
   Future<AiResponse> sendTaskMessage(String systemPrompt, String prompt) async {
-    if (_apiKey == null || _apiKey!.isEmpty) {
-      throw Exception('API Key is not configured. Please go to Settings.');
-    }
+    _ensureReady();
 
     int maxRetries = 4;
     int currentTry = 0;
@@ -494,23 +541,24 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
           }
         }
 
-        final response = await http
+        final client = http.Client();
+        _inFlightClient = client;
+        final response = await client
             .post(
               Uri.parse(requestUrl),
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer $_apiKey',
-                'HTTP-Referer': 'https://github.com/orailnoor/private-agent',
-                'X-Title': 'PrivateAgent',
-              },
+              headers: _headers(),
               body: jsonEncode({
                 'model': _model,
                 'messages': messages,
-                'temperature': _temperature,
+                'temperature': taskTemperature,
                 'max_tokens': _effectiveMaxTokens,
               }),
             )
             .timeout(const Duration(minutes: 30));
+        client.close();
+        if (identical(_inFlightClient, client)) {
+          _inFlightClient = null;
+        }
 
         if (response.statusCode != 200) {
           String errorMessage = response.body;
@@ -558,9 +606,8 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
           throw Exception('Network error after $maxRetries retries: $e');
         }
         int delaySeconds = 3 * currentTry;
-        developer.log(
+        _debugLog(
           'API call failed ($e), retrying $currentTry/$maxRetries in $delaySeconds seconds...',
-          name: 'PrivateAgent',
         );
         await Future.delayed(Duration(seconds: delaySeconds));
       }
@@ -592,7 +639,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         try {
           final json = jsonDecode(jsonStr) as Map<String, dynamic>;
           if (json.containsKey('action')) {
-            return AgentAction.fromJson(json);
+            return ActionPolicy.sanitize(AgentAction.fromJson(json));
           }
         } catch (e) {
           // If it still fails, it might be deeply truncated, try adding another brace
@@ -600,7 +647,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
             jsonStr += '\n}';
             final json = jsonDecode(jsonStr) as Map<String, dynamic>;
             if (json.containsKey('action')) {
-              return AgentAction.fromJson(json);
+              return ActionPolicy.sanitize(AgentAction.fromJson(json));
             }
           }
         }
@@ -623,9 +670,20 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
         cleanBaseUrl = cleanBaseUrl.replaceAll('/chat/completions', '');
       }
 
+      if (!LocalEndpoint.isAllowedBaseUrl(cleanBaseUrl)) {
+        return [];
+      }
+
+      final headers = <String, String>{};
+      if (apiKey.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $apiKey';
+      } else if (LocalEndpoint.isLocalHost(cleanBaseUrl)) {
+        headers['Authorization'] = 'Bearer local';
+      }
+
       final response = await http.get(
         Uri.parse('$cleanBaseUrl/models'),
-        headers: {'Authorization': 'Bearer $apiKey'},
+        headers: headers,
       );
 
       if (response.statusCode == 200) {
@@ -648,7 +706,7 @@ Answer questions, explain concepts, brainstorm, write emails/messages, and chat 
       }
       return [];
     } catch (e) {
-      print('Error fetching models: $e');
+      _debugLog('Error fetching models: $e');
       return [];
     }
   }

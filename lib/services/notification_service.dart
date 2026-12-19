@@ -34,6 +34,36 @@ class NotificationService {
     return _notificationsAllowed!;
   }
 
+  static const int ongoingTaskNotificationId = 42;
+
+  Future<void> showOngoingTaskNotification(String body) async {
+    if (!_initialized) await init();
+    if (!await requestPermission()) return;
+
+    const androidPlatformChannelSpecifics = AndroidNotificationDetails(
+      'task_progress_channel',
+      'Task Progress',
+      channelDescription: 'Shown while Odin is controlling the phone',
+      importance: Importance.low,
+      priority: Priority.low,
+      ongoing: true,
+      autoCancel: false,
+      category: AndroidNotificationCategory.progress,
+    );
+
+    await _notificationsPlugin.show(
+      ongoingTaskNotificationId,
+      'Odin is working',
+      body,
+      const NotificationDetails(android: androidPlatformChannelSpecifics),
+    );
+  }
+
+  Future<void> cancelOngoingTaskNotification() async {
+    if (!_initialized) await init();
+    await _notificationsPlugin.cancel(ongoingTaskNotificationId);
+  }
+
   Future<void> showTaskCompleteNotification(String title, String body) async {
     if (!_initialized) await init();
     if (!await requestPermission()) return;

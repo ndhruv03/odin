@@ -1,5 +1,5 @@
 name: private_agent
-description: "AI agent for Android"
+description: "Odin Android assistant"
 publish_to: "none"
 version: 1.0.2+2021
 
@@ -31,6 +31,8 @@ dependencies:
   # Storage
   shared_preferences: ^2.3.0
   path_provider: ^2.1.0
+  flutter_secure_storage: ^11.2.0
+  encrypt: ^5.0.3
 
   # Notifications
   flutter_local_notifications: ^18.0.0
@@ -39,8 +41,6 @@ dependencies:
   volume_controller: ^2.0.8
   screen_brightness: ^1.0.1
 
-  # Shizuku (optional)
-  shizuku_api: ^1.2.2
   share_plus: ^13.2.0
   intl: ^0.20.3
   flutter_overlay_window: ^0.5.0

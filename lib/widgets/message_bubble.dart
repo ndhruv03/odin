@@ -96,8 +96,17 @@ class MessageBubble extends StatelessWidget {
                 ),
               ),
             ],
-            // Message text
-            if (isUser)
+            if (!isUser && message.content.startsWith('⏳'))
+              Text(
+                message.content.replaceFirst('⏳ ', ''),
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurface,
+                  fontSize: 13.5,
+                  height: 1.4,
+                  fontWeight: FontWeight.w600,
+                ),
+              )
+            else if (isUser)
               SelectableText(
                 message.content,
                 style: TextStyle(

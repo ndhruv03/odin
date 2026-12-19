@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
+import '../core/context_budget.dart';
+import '../core/memory_policy.dart';
+import 'encrypted_file_store.dart';
 
 class TaskHistoryLogger {
   static Future<File> get _localFile async {
@@ -14,15 +17,24 @@ class TaskHistoryLogger {
       final file = await _localFile;
       
       final data = {
-        "goal": goal.trim(),
+        "goal": ContextBudget.clip(goal.trim(), ContextBudget.maxTurnChars),
         "status": status, // "Success", "Failed", "Cancelled"
         "total_tokens": totalTokens,
         "steps_taken": steps,
-        "trace": trace,
+        "trace": trace
+            .map((line) => ContextBudget.clip(line, ContextBudget.maxTurnChars))
+            .toList(),
         "timestamp": DateTime.now().toIso8601String(),
       };
-      
-      await file.writeAsString('${jsonEncode(data)}\n', mode: FileMode.append);
+
+      final existing = await EncryptedFileStore.read(file);
+      final lines = existing
+          .split('\n')
+          .where((line) => line.trim().isNotEmpty)
+          .toList();
+      lines.add(jsonEncode(data));
+      final kept = MemoryPolicy.keepLatest(lines, MemoryPolicy.maxTaskRecords);
+      await EncryptedFileStore.write(file, '${kept.join('\n')}\n');
     } catch (e) {
       print('Failed to write task history: $e');
     }
@@ -34,9 +46,16 @@ class TaskHistoryLogger {
       final file = await _localFile;
       if (!await file.exists()) return [];
 
-      final lines = await file.readAsLines();
-      return lines
+      final content = await EncryptedFileStore.read(file);
+      final lines = content
+          .split('\n')
           .where((line) => line.trim().isNotEmpty)
+          .toList();
+      final kept = MemoryPolicy.keepLatest(lines, MemoryPolicy.maxTaskRecords);
+      if (kept.length != lines.length) {
+        await EncryptedFileStore.write(file, '${kept.join('\n')}\n');
+      }
+      return kept
           .map((line) => jsonDecode(line) as Map<String, dynamic>)
           .toList()
           .reversed
